@@ -1,40 +1,34 @@
-import numpy as np
-from predator import parallel_env
+"""Minimal smoke tests for the Yautja vs Human environment."""
 
-def run_test():
-    # 1. Initialize with your custom abstraction numbers
-    env = parallel_env(
-        n_yautja=2, 
-        n_humans=15, 
-        map_size=80, 
-        render_mode="human" # Use "human" if you want to see the magent2 window
-    )
-    
-    observations, infos = env.reset()
-    print("Environment Reset Successful!")
+from __future__ import annotations
 
-    for step in range(200):
-        # 2. Generate random actions for all active agents
-        actions = {agent: env.action_space(agent).sample() for agent in env.agents}
-        
-        # 3. Step the environment
-        obs, rewards, terminations, truncations, infos = env.step(actions)
-        
-        # 4. Monitor Special Mechanics
-        # Access the internal class to check our custom dictionaries
-        inner_env = env.unwrapped
-        cloaked = inner_env.cloaked_agents
-        
-        if step % 20 == 0:
-            print(f"Step {step} | Active Agents: {len(env.agents)} | Cloaked: {len(cloaked)}")
+import unittest
 
-        # 5. Check if the game ended
-        if any(terminations.values()) or any(truncations.values()):
-            print("Episode Finished.")
-            break
+from src.env import parallel_env
 
-    env.close()
-    print("Test Complete.")
+
+class EnvSmokeTests(unittest.TestCase):
+	def test_env_reset(self):
+		env = parallel_env(render_mode=None, seed=123)
+		observations, infos = env.reset(seed=123)
+		self.assertTrue(isinstance(observations, dict))
+		self.assertTrue(isinstance(infos, dict))
+		self.assertGreater(len(env.agents), 0)
+		env.close()
+
+	def test_action_space_extensions(self):
+		env = parallel_env(render_mode=None, seed=123)
+		env.reset(seed=123)
+
+		yautja = next((agent for agent in env.agents if agent.startswith("yautja")), None)
+		human = next((agent for agent in env.agents if agent.startswith("human")), None)
+		self.assertIsNotNone(yautja)
+		self.assertIsNotNone(human)
+
+		self.assertGreater(env.action_spaces[yautja].n, env.BASE_YAUTJA_ACTION_N - 1)
+		self.assertGreater(len(env.HUMAN_ATTACK_ACTION_IDS), 0)
+		env.close()
+
 
 if __name__ == "__main__":
-    run_test()
+	unittest.main()

@@ -1,0 +1,764 @@
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import yaml
+from gymnasium import spaces
+from gymnasium.utils import EzPickle
+from pettingzoo.utils.conversions import parallel_to_aec_wrapper
+
+import magent2
+from magent2.environments.magent_env import magent_parallel_env, make_env
+
+from .rewards import apply_extraction_rewards
+
+
+DEFAULT_AGENT_CONFIG = {
+	"humans": {
+		"hp": 80,
+		"speed": 1,
+		"damage": 5,
+		"view_range": 7,
+		"attack_range": 5,
+		"step_recover": 0.0,
+		"step_reward": -0.01,
+		"dead_penalty": -20.0,
+		"attack_penalty": -0.02,
+		"attack_reward": 3.0,
+		"extraction_reward": 50.0,
+		"kill_reward": 0.0,
+	},
+	"yautja": {
+		"hp": 500,
+		"speed": 2,
+		"damage": 40,
+		"view_range": 15,
+		"attack_range": 1,
+		"step_recover": 0.1,
+		"step_reward": -0.005,
+		"dead_penalty": -1.0,
+		"attack_penalty": 0.0,
+		"attack_reward": 0.0,
+		"kill_reward": 20.0,
+		"cloak": {"duration": 20, "cooldown": 40, "reveal_distance": 2},
+		"plasma": {"range": 10, "damage": 200, "cooldown": 15, "breaks_cloak": True},
+		"medicomp": {"stay_steps": 5, "heal_pct": 0.1},
+	},
+}
+
+DEFAULT_ENV_CONFIG = {
+	"map": {"size": 80, "max_cycles": 1000},
+	"population": {"yautja": 1, "humans": 10},
+	"obstacles": {"foliage_density": 0.15, "rock_density": 0.05},
+	"extraction": {
+		"zone_size": 3,
+		"zone_count": 4,
+		"stay_steps": 4,
+		"inactive_steps": 50,
+		"active_steps": 50,
+		"global_reward": 10.0,
+		"flare_radius": 20,
+	},
+	"noise": {"radius": 20, "decay_steps": 1},
+	"channels": {"noise_map": True, "extraction_map": True},
+}
+
+
+def _deep_update(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
+	for key, value in updates.items():
+		if isinstance(value, dict) and isinstance(base.get(key), dict):
+			base[key] = _deep_update(base[key], value)
+		else:
+			base[key] = value
+	return base
+
+
+def _load_yaml(path: Path) -> Dict[str, Any]:
+	if not path.exists():
+		return {}
+	with path.open("r", encoding="utf-8") as handle:
+		data = yaml.safe_load(handle) or {}
+	return data
+
+
+def _load_configs(config_dir: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+	if config_dir is None:
+		config_dir = Path(__file__).resolve().parents[1] / "config"
+	agent_cfg = _deep_update(copy.deepcopy(DEFAULT_AGENT_CONFIG), _load_yaml(config_dir / "agent_config.yaml"))
+	env_cfg = _deep_update(copy.deepcopy(DEFAULT_ENV_CONFIG), _load_yaml(config_dir / "env_config.yaml"))
+	return agent_cfg, env_cfg
+
+
+def parallel_env(
+	n_yautja: Optional[int] = None,
+	n_humans: Optional[int] = None,
+	map_size: Optional[int] = None,
+	max_cycles: Optional[int] = None,
+	render_mode: Optional[str] = None,
+	seed: Optional[int] = None,
+	config_dir: Optional[Path] = None,
+):
+	return _parallel_env(
+		n_yautja=n_yautja,
+		n_humans=n_humans,
+		map_size=map_size,
+		max_cycles=max_cycles,
+		render_mode=render_mode,
+		seed=seed,
+		config_dir=config_dir,
+	)
+
+
+def raw_env(
+	n_yautja: Optional[int] = None,
+	n_humans: Optional[int] = None,
+	map_size: Optional[int] = None,
+	max_cycles: Optional[int] = None,
+	seed: Optional[int] = None,
+	config_dir: Optional[Path] = None,
+):
+	return parallel_to_aec_wrapper(
+		parallel_env(
+			n_yautja=n_yautja,
+			n_humans=n_humans,
+			map_size=map_size,
+			max_cycles=max_cycles,
+			render_mode=None,
+			seed=seed,
+			config_dir=config_dir,
+		)
+	)
+
+
+env = make_env(raw_env)
+
+
+def get_config(map_size: int, seed: Optional[int], agent_cfg: Dict[str, Any]) -> magent2.gridworld.Config:
+	gw = magent2.gridworld
+	cfg = gw.Config()
+	cfg.set({"map_width": map_size, "map_height": map_size})
+	if seed is not None:
+		cfg.set({"seed": seed})
+
+	yautja_cfg = agent_cfg["yautja"]
+	human_cfg = agent_cfg["humans"]
+
+	yautja_opts = {
+		"hp": yautja_cfg["hp"],
+		"speed": yautja_cfg["speed"],
+		"damage": yautja_cfg["damage"],
+		"step_recover": yautja_cfg["step_recover"],
+		"view_range": gw.CircleRange(int(yautja_cfg["view_range"])),
+		"attack_range": gw.CircleRange(int(yautja_cfg["attack_range"])),
+		"step_reward": yautja_cfg["step_reward"],
+		"dead_penalty": yautja_cfg["dead_penalty"],
+		"attack_penalty": yautja_cfg["attack_penalty"],
+	}
+
+	human_opts = {
+		"hp": human_cfg["hp"],
+		"speed": human_cfg["speed"],
+		"damage": human_cfg["damage"],
+		"step_recover": human_cfg["step_recover"],
+		"view_range": gw.CircleRange(int(human_cfg["view_range"])),
+		"attack_range": gw.CircleRange(int(human_cfg["attack_range"])),
+		"step_reward": human_cfg["step_reward"],
+		"dead_penalty": human_cfg["dead_penalty"],
+		"attack_penalty": human_cfg["attack_penalty"],
+	}
+
+	yautja_type = cfg.register_agent_type("yautja", yautja_opts)
+	human_type = cfg.register_agent_type("human", human_opts)
+
+	g_yautja = cfg.add_group(yautja_type)
+	g_human = cfg.add_group(human_type)
+
+	y_sym = gw.AgentSymbol(g_yautja, index="any")
+	h_sym = gw.AgentSymbol(g_human, index="any")
+
+	cfg.add_reward_rule(gw.Event(y_sym, "attack", h_sym), receiver=y_sym, value=yautja_cfg["attack_reward"])
+	cfg.add_reward_rule(gw.Event(h_sym, "attack", y_sym), receiver=h_sym, value=human_cfg["attack_reward"])
+	if yautja_cfg.get("kill_reward", 0.0):
+		cfg.add_reward_rule(gw.Event(y_sym, "kill", h_sym), receiver=y_sym, value=yautja_cfg["kill_reward"])
+	if human_cfg.get("kill_reward", 0.0):
+		cfg.add_reward_rule(gw.Event(h_sym, "kill", y_sym), receiver=h_sym, value=human_cfg["kill_reward"])
+
+	return cfg
+
+
+class _parallel_env(magent_parallel_env, EzPickle):
+	def __init__(
+		self,
+		n_yautja: Optional[int],
+		n_humans: Optional[int],
+		map_size: Optional[int],
+		max_cycles: Optional[int],
+		render_mode: Optional[str],
+		seed: Optional[int],
+		config_dir: Optional[Path],
+	):
+		self.agent_cfg, self.env_cfg = _load_configs(config_dir)
+
+		population = self.env_cfg["population"]
+		map_cfg = self.env_cfg["map"]
+
+		self.n_yautja = int(n_yautja if n_yautja is not None else population["yautja"])
+		self.n_humans = int(n_humans if n_humans is not None else population["humans"])
+		self.map_size = int(map_size if map_size is not None else map_cfg["size"])
+		self.max_cycles = int(max_cycles if max_cycles is not None else map_cfg["max_cycles"])
+		self.seed_value = seed
+
+		EzPickle.__init__(
+			self,
+			n_yautja,
+			n_humans,
+			map_size,
+			max_cycles,
+			render_mode,
+			seed,
+			config_dir,
+		)
+
+		self.rng = np.random.default_rng(seed)
+
+		config = get_config(self.map_size, seed, self.agent_cfg)
+		env = magent2.GridWorld(config)
+
+		reward_vals = np.array([
+			self.agent_cfg["humans"]["attack_reward"],
+			self.agent_cfg["yautja"]["attack_reward"],
+			self.agent_cfg["humans"]["extraction_reward"],
+			self.agent_cfg["yautja"]["kill_reward"],
+		])
+		reward_range = [float(reward_vals[reward_vals < 0].sum()), float(reward_vals[reward_vals > 0].sum())]
+
+		self.NOISE_RADIUS = int(self.env_cfg["noise"]["radius"])
+		self.NOISE_DECAY = int(self.env_cfg["noise"].get("decay_steps", 1))
+		self.NOISE_MAP_SHAPE = (self.map_size, self.map_size)
+		self.include_noise_map = bool(self.env_cfg["channels"].get("noise_map", True))
+		self.include_extraction_map = bool(self.env_cfg["channels"].get("extraction_map", True))
+
+		yautja_cfg = self.agent_cfg["yautja"]
+		self.CLOAK_DURATION = int(yautja_cfg["cloak"]["duration"])
+		self.CLOAK_COOLDOWN_MAX = int(yautja_cfg["cloak"]["cooldown"])
+		self.CLOAK_REVEAL_DISTANCE = int(yautja_cfg["cloak"]["reveal_distance"])
+		self.PLASMA_RANGE = int(yautja_cfg["plasma"]["range"])
+		self.PLASMA_DAMAGE = int(yautja_cfg["plasma"]["damage"])
+		self.PLASMA_COOLDOWN_MAX = int(yautja_cfg["plasma"]["cooldown"])
+		self.PLASMA_BREAKS_CLOAK = bool(yautja_cfg["plasma"]["breaks_cloak"])
+		self.MEDICOMP_STEPS = int(yautja_cfg["medicomp"]["stay_steps"])
+		self.MEDICOMP_HEAL_PCT = float(yautja_cfg["medicomp"]["heal_pct"])
+
+		self.extraction_cfg = self.env_cfg["extraction"]
+		self.zone_size = int(self.extraction_cfg["zone_size"])
+		self.zone_count = int(self.extraction_cfg["zone_count"])
+		self.extraction_stay_steps = int(self.extraction_cfg["stay_steps"])
+		self.extraction_inactive_steps = int(self.extraction_cfg["inactive_steps"])
+		self.extraction_active_steps = int(self.extraction_cfg["active_steps"])
+		self.extraction_global_reward = float(self.extraction_cfg["global_reward"])
+
+		self.foliage_pos: set[Tuple[int, int]] = set()
+		self.rock_pos: set[Tuple[int, int]] = set()
+		self.extraction_zones: List[List[Tuple[int, int]]] = []
+		self.active_zone_index: Optional[int] = None
+		self.zone_cycle_index = 0
+
+		self.noise_events: List[Dict[str, Any]] = []
+		self.cloaked_agents: set[str] = set()
+		self.cloak_timers: Dict[str, int] = {}
+		self.cloak_cooldowns: Dict[str, int] = {}
+		self.plasma_cooldowns: Dict[str, int] = {}
+		self.medicomp_stay: Dict[str, int] = {}
+		self.extraction_counters: Dict[str, int] = {}
+		self.extracted_agents: set[str] = set()
+		self.elapsed_steps = 0
+
+		names = ["yautja", "human"]
+		super().__init__(
+			env,
+			env.get_handles(),
+			names,
+			self.map_size,
+			self.max_cycles,
+			reward_range,
+			False,
+			False,
+			render_mode,
+		)
+
+		yautja_agent = next((agent for agent in self.agents if "yautja" in agent), None)
+		human_agent = next((agent for agent in self.agents if "human" in agent), None)
+
+		if yautja_agent is not None:
+			base_space = self.action_spaces[yautja_agent]
+			self.BASE_YAUTJA_ACTION_N = base_space.n
+			self.PLASMA_ACTION_ID = self.BASE_YAUTJA_ACTION_N
+			self.CLOAK_ACTION_ID = self.BASE_YAUTJA_ACTION_N + 1
+			for agent in self.agents:
+				if "yautja" in agent:
+					self.action_spaces[agent] = spaces.Discrete(self.BASE_YAUTJA_ACTION_N + 2)
+		else:
+			self.BASE_YAUTJA_ACTION_N = 0
+			self.PLASMA_ACTION_ID = 0
+			self.CLOAK_ACTION_ID = 0
+
+		if human_agent is not None:
+			self.HUMAN_BASE_ACTION_N = self.action_spaces[human_agent].n
+			self.HUMAN_ATTACK_ACTION_IDS = set(range(self.HUMAN_BASE_ACTION_N - 4, self.HUMAN_BASE_ACTION_N))
+		else:
+			self.HUMAN_BASE_ACTION_N = 0
+			self.HUMAN_ATTACK_ACTION_IDS = set()
+
+		if yautja_agent is not None and self.include_noise_map:
+			noise_space = spaces.Box(
+				low=0.0,
+				high=1.0,
+				shape=self.NOISE_MAP_SHAPE,
+				dtype=np.float32,
+			)
+			for agent in self.agents:
+				if "yautja" in agent:
+					self.observation_spaces[agent] = spaces.Dict({
+						"vision": self.observation_spaces[agent],
+						"noise": noise_space,
+					})
+
+		if human_agent is not None and self.include_extraction_map:
+			extraction_space = spaces.Box(
+				low=0.0,
+				high=1.0,
+				shape=self.NOISE_MAP_SHAPE,
+				dtype=np.float32,
+			)
+			for agent in self.agents:
+				if "human" in agent:
+					self.observation_spaces[agent] = spaces.Dict({
+						"vision": self.observation_spaces[agent],
+						"extraction": extraction_space,
+					})
+
+	def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None):
+		if seed is not None:
+			self.rng = np.random.default_rng(seed)
+			self.seed_value = seed
+
+		reset_result = super().reset(seed=seed, options=options)
+		if isinstance(reset_result, tuple) and len(reset_result) == 2:
+			observations, infos = reset_result
+		else:
+			observations = reset_result
+			infos = {agent: {} for agent in self.agents}
+
+		self.cloaked_agents.clear()
+		self.cloak_timers.clear()
+		self.cloak_cooldowns.clear()
+		self.plasma_cooldowns.clear()
+		self.medicomp_stay.clear()
+		self.extraction_counters = {agent: 0 for agent in self.agents if "human" in agent}
+		self.extracted_agents.clear()
+		self.noise_events.clear()
+		self.active_zone_index = None
+		self.zone_cycle_index = 0
+		self.elapsed_steps = 0
+
+		observations = self._apply_vision_rules(observations)
+		observations = self._apply_cloak_mask(observations)
+		observations = self._augment_observations(observations)
+
+		return observations, infos
+
+	def step(self, actions: Dict[str, int]):
+		actions = actions.copy()
+		raw_actions = actions.copy()
+
+		self._update_extraction_activation()
+		self._tick_noise_events()
+
+		for agent_id, action in actions.items():
+			if "human" in agent_id and action in self.HUMAN_ATTACK_ACTION_IDS:
+				pos = self._get_agent_position(agent_id)
+				if pos is not None:
+					self._add_noise_event(pos)
+
+		for agent_id, action in list(actions.items()):
+			if "yautja" not in agent_id:
+				continue
+
+			if action == self.PLASMA_ACTION_ID:
+				if self.plasma_cooldowns.get(agent_id, 0) == 0:
+					self._fire_plasma_caster(agent_id)
+					self.plasma_cooldowns[agent_id] = self.PLASMA_COOLDOWN_MAX
+					if self.PLASMA_BREAKS_CLOAK and agent_id in self.cloaked_agents:
+						self.cloaked_agents.discard(agent_id)
+						self.cloak_cooldowns[agent_id] = self.CLOAK_COOLDOWN_MAX
+				actions[agent_id] = 0
+
+			elif action == self.CLOAK_ACTION_ID:
+				if agent_id not in self.cloaked_agents and self.cloak_cooldowns.get(agent_id, 0) == 0:
+					self.cloaked_agents.add(agent_id)
+					self.cloak_timers[agent_id] = self.CLOAK_DURATION
+				actions[agent_id] = 0
+
+		observations, rewards, terminations, truncations, infos = super().step(actions)
+
+		self.elapsed_steps += 1
+
+		for agent_id in self.agents:
+			if "yautja" in agent_id:
+				if agent_id in self.cloaked_agents:
+					self.cloak_timers[agent_id] -= 1
+					if self.cloak_timers[agent_id] <= 0:
+						self.cloaked_agents.remove(agent_id)
+						self.cloak_cooldowns[agent_id] = self.CLOAK_COOLDOWN_MAX
+				elif self.cloak_cooldowns.get(agent_id, 0) > 0:
+					self.cloak_cooldowns[agent_id] -= 1
+
+				if self.plasma_cooldowns.get(agent_id, 0) > 0:
+					self.plasma_cooldowns[agent_id] -= 1
+
+				stayed = raw_actions.get(agent_id, 0) == 0
+				if stayed:
+					self.medicomp_stay[agent_id] = self.medicomp_stay.get(agent_id, 0) + 1
+					if self.medicomp_stay[agent_id] >= self.MEDICOMP_STEPS:
+						self._apply_medicomp_heal(agent_id)
+						self.medicomp_stay[agent_id] = 0
+				else:
+					self.medicomp_stay[agent_id] = 0
+
+		extracted = self._apply_extraction(rewards)
+		if extracted:
+			apply_extraction_rewards(
+				rewards,
+				extracted_agents=extracted,
+				human_agents=[a for a in self.agents if "human" in a],
+				extraction_reward=self.agent_cfg["humans"]["extraction_reward"],
+				global_reward=self.extraction_global_reward,
+			)
+			for agent_id in extracted:
+				terminations[agent_id] = True
+			self.agents = [agent for agent in self.agents if agent not in extracted]
+
+		observations = self._apply_vision_rules(observations)
+		observations = self._apply_cloak_mask(observations)
+		observations = self._augment_observations(observations)
+
+		return observations, rewards, terminations, truncations, infos
+
+	def generate_map(self):
+		env, map_size, handles = self.env, self.map_size, self.handles
+		self.foliage_pos = set()
+		self.rock_pos = set()
+		self.extraction_zones = []
+
+		y_start_x = map_size // 2
+		y_start_y = map_size // 2
+		y_side = int(math.ceil(math.sqrt(self.n_yautja)))
+		yautja_pos = []
+		for i in range(self.n_yautja):
+			x = y_start_x + (i % y_side)
+			y = y_start_y + (i // y_side)
+			yautja_pos.append((x, y))
+		env.add_agents(handles[0], method="custom", pos=yautja_pos)
+
+		h_start_x = max(1, map_size // 6)
+		h_start_y = max(1, map_size // 6)
+		h_side = int(math.ceil(math.sqrt(self.n_humans)))
+		human_pos = []
+		for i in range(self.n_humans):
+			x = h_start_x + (i % h_side)
+			y = h_start_y + (i // h_side)
+			human_pos.append((x, y))
+		env.add_agents(handles[1], method="custom", pos=human_pos)
+
+		for x in range(map_size):
+			for y in range(map_size):
+				if h_start_x <= x < h_start_x + h_side and h_start_y <= y < h_start_y + h_side:
+					continue
+				if y_start_x <= x < y_start_x + y_side and y_start_y <= y < y_start_y + y_side:
+					continue
+
+				roll = self.rng.random()
+				if roll < self.env_cfg["obstacles"]["foliage_density"]:
+					self.foliage_pos.add((x, y))
+				elif roll < self.env_cfg["obstacles"]["foliage_density"] + self.env_cfg["obstacles"]["rock_density"]:
+					self.rock_pos.add((x, y))
+
+		all_walls = list(self.foliage_pos) + list(self.rock_pos)
+		if all_walls:
+			env.add_walls(method="custom", pos=all_walls)
+
+		self._generate_extraction_zones()
+
+	def _generate_extraction_zones(self):
+		zones = []
+		margin = max(2, self.zone_size + 1)
+		attempts = 0
+
+		while len(zones) < self.zone_count and attempts < self.zone_count * 20:
+			attempts += 1
+			x = self.rng.integers(self.map_size - margin, self.map_size - 1)
+			y = self.rng.integers(self.map_size - margin, self.map_size - 1)
+			zone = []
+			for dx in range(self.zone_size):
+				for dy in range(self.zone_size):
+					pos = (x - dx, y - dy)
+					if pos in self.rock_pos:
+						continue
+					zone.append(pos)
+
+			if zone:
+				zones.append(zone)
+
+		self.extraction_zones = zones
+
+	def _update_extraction_activation(self):
+		total_cycle = self.extraction_inactive_steps + self.extraction_active_steps
+		if total_cycle <= 0 or not self.extraction_zones:
+			self.active_zone_index = None
+			return
+
+		phase = self.elapsed_steps % total_cycle
+		if phase < self.extraction_inactive_steps:
+			self.active_zone_index = None
+		else:
+			if self.active_zone_index is None or phase == self.extraction_inactive_steps:
+				self.active_zone_index = int(self.rng.integers(len(self.extraction_zones)))
+
+	def _apply_extraction(self, rewards: Dict[str, float]) -> List[str]:
+		extracted = []
+		if self.active_zone_index is None:
+			for agent_id in self.extraction_counters:
+				self.extraction_counters[agent_id] = 0
+			return extracted
+
+		active_zone = set(self.extraction_zones[self.active_zone_index])
+		for agent_id in list(self.extraction_counters.keys()):
+			pos = self._get_agent_position(agent_id)
+			if pos is None:
+				continue
+			if pos in active_zone:
+				self.extraction_counters[agent_id] += 1
+				self._add_noise_event(pos, radius_override=self.extraction_cfg["flare_radius"])
+			else:
+				self.extraction_counters[agent_id] = 0
+
+			if self.extraction_counters[agent_id] >= self.extraction_stay_steps:
+				extracted.append(agent_id)
+				self._remove_agent(agent_id)
+				self.extraction_counters.pop(agent_id, None)
+
+		return extracted
+
+	def _apply_vision_rules(self, observations: Dict[str, np.ndarray]):
+		for agent_id, obs in observations.items():
+			pos = self._get_agent_position(agent_id)
+			if pos is None:
+				continue
+
+			is_thermal = "yautja" in agent_id
+			view_size = obs.shape[0]
+			center = view_size // 2
+
+			for r in range(view_size):
+				for c in range(view_size):
+					gx = pos[0] + (r - center)
+					gy = pos[1] + (c - center)
+					if self._is_vision_blocked(pos, (gx, gy), is_thermal=is_thermal):
+						obs[r, c, :] = 0
+		return observations
+
+	def _apply_cloak_mask(self, observations: Dict[str, np.ndarray]):
+		if not self.cloaked_agents:
+			return observations
+
+		for agent_id, obs in observations.items():
+			if "human" not in agent_id:
+				continue
+			center = obs.shape[0] // 2
+			human_pos = self._get_agent_position(agent_id)
+			if human_pos is None:
+				continue
+
+			for cloaked_id in self.cloaked_agents:
+				y_pos = self._get_agent_position(cloaked_id)
+				if y_pos is None:
+					continue
+				dist = abs(y_pos[0] - human_pos[0]) + abs(y_pos[1] - human_pos[1])
+				if dist <= self.CLOAK_REVEAL_DISTANCE:
+					continue
+
+				r = center + (y_pos[0] - human_pos[0])
+				c = center + (y_pos[1] - human_pos[1])
+				if 0 <= r < obs.shape[0] and 0 <= c < obs.shape[1]:
+					obs[r, c, :] = 0
+
+		return observations
+
+	def _augment_observations(self, observations: Dict[str, np.ndarray]):
+		extraction_map = self._build_extraction_map() if self.include_extraction_map else None
+		updated: Dict[str, Any] = {}
+
+		for agent_id, obs in observations.items():
+			if "yautja" in agent_id and self.include_noise_map:
+				updated[agent_id] = {
+					"vision": obs,
+					"noise": self._build_noise_map(agent_id),
+				}
+			elif "human" in agent_id and self.include_extraction_map:
+				updated[agent_id] = {
+					"vision": obs,
+					"extraction": extraction_map,
+				}
+			else:
+				updated[agent_id] = obs
+
+		return updated
+
+	def _build_noise_map(self, agent_id: str) -> np.ndarray:
+		noise_map = np.zeros(self.NOISE_MAP_SHAPE, dtype=np.float32)
+		y_pos = self._get_agent_position(agent_id)
+		if y_pos is None:
+			return noise_map
+
+		for event in self.noise_events:
+			n_pos = event["pos"]
+			radius = int(event.get("radius") or self.NOISE_RADIUS)
+			radius_sq = radius * radius
+			dx = n_pos[0] - y_pos[0]
+			dy = n_pos[1] - y_pos[1]
+			if dx * dx + dy * dy <= radius_sq:
+				if 0 <= n_pos[0] < self.map_size and 0 <= n_pos[1] < self.map_size:
+					noise_map[n_pos[0], n_pos[1]] = 1.0
+
+		return noise_map
+
+	def _build_extraction_map(self) -> np.ndarray:
+		extraction_map = np.zeros(self.NOISE_MAP_SHAPE, dtype=np.float32)
+		if self.active_zone_index is None:
+			return extraction_map
+
+		active_zone = self.extraction_zones[self.active_zone_index]
+		for x in range(self.map_size):
+			for y in range(self.map_size):
+				best = min(abs(x - zx) + abs(y - zy) for zx, zy in active_zone)
+				extraction_map[x, y] = 1.0 / (1.0 + best)
+
+		return extraction_map
+
+	def _add_noise_event(self, pos: Tuple[int, int], radius_override: Optional[int] = None):
+		self.noise_events.append({
+			"pos": pos,
+			"ttl": self.NOISE_DECAY,
+			"radius": radius_override,
+		})
+
+	def _tick_noise_events(self):
+		if not self.noise_events:
+			return
+		kept = []
+		for event in self.noise_events:
+			event["ttl"] -= 1
+			if event["ttl"] > 0:
+				kept.append(event)
+		self.noise_events = kept
+
+	def _is_vision_blocked(self, start: Tuple[int, int], end: Tuple[int, int], is_thermal: bool) -> bool:
+		x1, y1 = start
+		x2, y2 = end
+		steps = max(abs(x2 - x1), abs(y2 - y1))
+		if steps == 0:
+			return False
+
+		for i in range(1, steps):
+			curr_x = int(x1 + (x2 - x1) * (i / steps))
+			curr_y = int(y1 + (y2 - y1) * (i / steps))
+			pos = (curr_x, curr_y)
+			if pos in self.rock_pos:
+				return True
+			if not is_thermal and pos in self.foliage_pos:
+				return True
+
+		return False
+
+	def _fire_plasma_caster(self, attacker_id: str):
+		pos = self._get_agent_position(attacker_id)
+		if pos is None:
+			return
+
+		best_target = None
+		min_dist = self.PLASMA_RANGE + 1
+
+		for target_id in self.agents:
+			if "human" not in target_id:
+				continue
+			t_pos = self._get_agent_position(target_id)
+			if t_pos is None:
+				continue
+			dist = math.sqrt((pos[0] - t_pos[0]) ** 2 + (pos[1] - t_pos[1]) ** 2)
+			if dist <= self.PLASMA_RANGE and not self._is_vision_blocked(pos, t_pos, is_thermal=True):
+				if dist < min_dist:
+					min_dist = dist
+					best_target = target_id
+
+		if best_target is not None:
+			self._apply_damage(best_target, self.PLASMA_DAMAGE)
+
+	def _apply_damage(self, target_id: str, damage: int):
+		handle, local_idx = self._get_agent_handle_and_local_index(target_id)
+		if handle is None:
+			return
+		try:
+			hp = self.env.get_agent_hp(handle)
+			new_hp = max(0, int(hp[local_idx]) - int(damage))
+			self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([new_hp], dtype=np.int32))
+		except Exception:
+			return
+
+	def _apply_medicomp_heal(self, agent_id: str):
+		handle, local_idx = self._get_agent_handle_and_local_index(agent_id)
+		if handle is None:
+			return
+		try:
+			hp = self.env.get_agent_hp(handle)
+			max_hp = self.agent_cfg["yautja"]["hp"]
+			heal = int(max_hp * self.MEDICOMP_HEAL_PCT)
+			new_hp = min(max_hp, int(hp[local_idx]) + heal)
+			self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([new_hp], dtype=np.int32))
+		except Exception:
+			return
+
+	def _agent_global_id(self, agent_id: str) -> int:
+		return self.possible_agents.index(agent_id)
+
+	def _get_agent_handle_and_local_index(self, agent_id: str):
+		global_id = self._agent_global_id(agent_id)
+		for handle in self.handles:
+			ids = self.env.get_agent_id(handle)
+			matches = np.where(ids == global_id)[0]
+			if len(matches) > 0:
+				return handle, int(matches[0])
+		return None, None
+
+	def _get_agent_position(self, agent_id: str) -> Optional[Tuple[int, int]]:
+		global_id = self._agent_global_id(agent_id)
+		for handle in self.handles:
+			ids = self.env.get_agent_id(handle)
+			positions = self.env.get_pos(handle)
+			matches = np.where(ids == global_id)[0]
+			if len(matches) > 0:
+				return tuple(positions[matches[0]])
+		return None
+
+	def _remove_agent(self, agent_id: str):
+		handle, _ = self._get_agent_handle_and_local_index(agent_id)
+		if handle is None:
+			return
+		try:
+			global_id = self._agent_global_id(agent_id)
+			self.env.remove_agents(handle, np.array([global_id], dtype=np.int32))
+		except Exception:
+			return

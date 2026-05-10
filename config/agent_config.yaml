@@ -1,0 +1,37 @@
+humans:
+  hp: 80
+  speed: 1
+  damage: 5
+  view_range: 7
+  attack_range: 5
+  step_recover: 0.0
+  step_reward: -0.01
+  dead_penalty: -20.0
+  attack_penalty: -0.02
+  attack_reward: 3.0
+  extraction_reward: 50.0
+
+yautja:
+  hp: 500
+  speed: 2
+  damage: 40
+  view_range: 15
+  attack_range: 1
+  step_recover: 0.1
+  step_reward: -0.005
+  dead_penalty: -1.0
+  attack_penalty: 0.0
+  attack_reward: 0.0
+  kill_reward: 20.0
+  cloak:
+    duration: 20
+    cooldown: 40
+    reveal_distance: 2
+  plasma:
+    range: 10
+    damage: 200
+    cooldown: 15
+    breaks_cloak: true
+  medicomp:
+    stay_steps: 5
+    heal_pct: 0.1
