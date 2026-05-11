@@ -29,7 +29,7 @@ RENDER_COLORS = {
     "extraction_on":  (255, 220,   0),
 }
 
-RENDER_CELL_SIZE = 8 
+RENDER_CELL_SIZE = 16 
 RENDER_FPS       = 30
 
 

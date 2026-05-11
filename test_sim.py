@@ -310,6 +310,8 @@ def run_scenario():
     print(f"    Yautja : {rewards.get(yautja_id, 0.0):.3f}")
     print(f"    Human  : {rewards.get(human_id,  0.0):.3f}")
 
+    
+    _visual_pause(env, steps=PAUSE_STEPS * 2)
     env.close()
     print(f"\n{SEP_THICK}")
     print("  Scenario complete.")
