@@ -1,5 +1,5 @@
 map:
-  size: 80
+  size: 160
   max_cycles: 1000
 
 population:

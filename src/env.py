@@ -16,6 +16,22 @@ from magent2.environments.magent_env import magent_parallel_env, make_env
 
 from .rewards import apply_extraction_rewards
 
+import pygame
+
+RENDER_COLORS = {
+    "background":     ( 20,  20,  20),
+    "foliage":        ( 34,  85,  34),
+    "rock":           ( 90,  80,  70),
+    "human":          ( 50, 130, 255),
+    "yautja":         (220,  50,  50),
+    "yautja_cloaked": ( 80,  80, 200),
+    "extraction_off": ( 60,  60,  60),
+    "extraction_on":  (255, 220,   0),
+}
+
+RENDER_CELL_SIZE = 8  
+RENDER_FPS       = 30
+
 
 DEFAULT_AGENT_CONFIG = {
 	"humans": {
@@ -211,6 +227,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.map_size = int(map_size if map_size is not None else map_cfg["size"])
 		self.max_cycles = int(max_cycles if max_cycles is not None else map_cfg["max_cycles"])
 		self.seed_value = seed
+		
+		self._render_surface = None
+		self._render_clock   = None
 
 		EzPickle.__init__(
 			self,
@@ -369,7 +388,76 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		observations = self._apply_cloak_mask(observations)
 		observations = self._augment_observations(observations)
 
+		# ── pygame window setup ───────────────────────────────────────────
+		if self.render_mode == "human":
+			if not pygame.get_init():
+				pygame.init()
+			size = self.map_size * RENDER_CELL_SIZE
+			if self._render_surface is None:
+				self._render_surface = pygame.display.set_mode((size, size))
+				pygame.display.set_caption("Yautja vs Humans")
+			if self._render_clock is None:
+				self._render_clock = pygame.time.Clock()
+		# ─────────────────────────────────────────────────────────────────
+
 		return observations, infos
+
+	def render(self):
+		if self.render_mode != "human":
+			return
+
+		for event in pygame.event.get():
+			if event.type == pygame.QUIT:
+				self.close()
+				return
+
+		surface = self._render_surface
+		surface.fill(RENDER_COLORS["background"])
+
+		for (x, y) in self.foliage_pos:
+			pygame.draw.rect(surface, RENDER_COLORS["foliage"],
+							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE,
+							RENDER_CELL_SIZE, RENDER_CELL_SIZE))
+		for (x, y) in self.rock_pos:
+			pygame.draw.rect(surface, RENDER_COLORS["rock"],
+							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE,
+							RENDER_CELL_SIZE, RENDER_CELL_SIZE))
+
+		for idx, zone in enumerate(self.extraction_zones):
+			active = (idx == self.active_zone_index)
+			color  = RENDER_COLORS["extraction_on"] if active else RENDER_COLORS["extraction_off"]
+			for (x, y) in zone:
+				pygame.draw.rect(surface, color,
+								(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE,
+								RENDER_CELL_SIZE, RENDER_CELL_SIZE))
+
+		r = max(2, RENDER_CELL_SIZE // 2 - 1)
+		for agent_id in self.possible_agents:
+			pos = self._get_agent_position(agent_id)
+			if pos is None:
+				continue
+			x, y = pos
+			if "yautja" in agent_id:
+				color = (RENDER_COLORS["yautja_cloaked"]
+						if agent_id in self.cloaked_agents
+						else RENDER_COLORS["yautja"])
+			else:
+				color = RENDER_COLORS["human"]
+			cx = y * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2
+			cy = x * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2
+			pygame.draw.circle(surface, color, (cx, cy), r)
+
+		pygame.display.flip()
+		self._render_clock.tick(RENDER_FPS)
+
+
+	def close(self):
+		if self._render_surface is not None:
+			pygame.quit()
+			self._render_surface = None
+			self._render_clock   = None
+		super().close()
+
 
 	def step(self, actions: Dict[str, int]):
 		actions = actions.copy()
@@ -500,9 +588,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		while len(zones) < self.zone_count and attempts < self.zone_count * 20:
 			attempts += 1
-			x = self.rng.integers(self.map_size - margin, self.map_size - 1)
-			y = self.rng.integers(self.map_size - margin, self.map_size - 1)
+			x = self.rng.integers(margin, self.map_size - margin)  # was: map_size - margin, map_size - 1
+			y = self.rng.integers(margin, self.map_size - margin)  # was: map_size - margin, map_size - 1
 			zone = []
+
 			for dx in range(self.zone_size):
 				for dy in range(self.zone_size):
 					pos = (x - dx, y - dy)
@@ -511,6 +600,16 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					zone.append(pos)
 
 			if zone:
+				zones.append(zone)
+
+			# reject if too close to an already-placed zone
+			min_spacing = self.zone_size * 3
+			too_close = any(
+				abs(x - zx) < min_spacing and abs(y - zy) < min_spacing
+				for existing in zones
+				for zx, zy in existing[:1]  # just check the anchor point
+			)
+			if zone and not too_close:
 				zones.append(zone)
 
 		self.extraction_zones = zones
