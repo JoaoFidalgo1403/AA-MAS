@@ -29,7 +29,7 @@ RENDER_COLORS = {
     "extraction_on":  (255, 220,   0),
 }
 
-RENDER_CELL_SIZE = 8  
+RENDER_CELL_SIZE = 16 
 RENDER_FPS       = 30
 
 
@@ -416,21 +416,37 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		surface = self._render_surface
 		surface.fill(RENDER_COLORS["background"])
 
+		banner_height = 30
+		pygame.draw.rect(surface, (0, 0, 0), (0, 0, self.map_size * RENDER_CELL_SIZE, banner_height))
+		
+		if pygame.font.get_init():
+			font = pygame.font.SysFont("Arial", 18, bold=True)
+			
+			y_count = len([a for a in self.agents if "yautja" in a])
+			h_count = len([a for a in self.agents if "human" in a])
+			
+			status_text = f"Y: {y_count}  vs  H: {h_count} | Step: {self.elapsed_steps}"
+			text_surf = font.render(status_text, True, (255, 255, 255))
+			surface.blit(text_surf, (10, 5))
+
+		offset = banner_height 
+
 		for (x, y) in self.foliage_pos:
 			pygame.draw.rect(surface, RENDER_COLORS["foliage"],
-							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE,
+							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE + offset,
 							RENDER_CELL_SIZE, RENDER_CELL_SIZE))
+		
 		for (x, y) in self.rock_pos:
 			pygame.draw.rect(surface, RENDER_COLORS["rock"],
-							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE,
+							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE + offset,
 							RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 
 		for idx, zone in enumerate(self.extraction_zones):
 			active = (idx == self.active_zone_index)
-			color  = RENDER_COLORS["extraction_on"] if active else RENDER_COLORS["extraction_off"]
+			color = RENDER_COLORS["extraction_on"] if active else RENDER_COLORS["extraction_off"]
 			for (x, y) in zone:
 				pygame.draw.rect(surface, color,
-								(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE,
+								(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE + offset,
 								RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 
 		r = max(2, RENDER_CELL_SIZE // 2 - 1)
@@ -445,8 +461,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 						else RENDER_COLORS["yautja"])
 			else:
 				color = RENDER_COLORS["human"]
+				
 			cx = y * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2
-			cy = x * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2
+			cy = x * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2 + offset
 			pygame.draw.circle(surface, color, (cx, cy), r)
 
 		pygame.display.flip()
@@ -485,13 +502,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					if self.PLASMA_BREAKS_CLOAK and agent_id in self.cloaked_agents:
 						self.cloaked_agents.discard(agent_id)
 						self.cloak_cooldowns[agent_id] = self.CLOAK_COOLDOWN_MAX
-				actions[agent_id] = 0
+				actions[agent_id] = 1
 
 			elif action == self.CLOAK_ACTION_ID:
 				if agent_id not in self.cloaked_agents and self.cloak_cooldowns.get(agent_id, 0) == 0:
 					self.cloaked_agents.add(agent_id)
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
-				actions[agent_id] = 0
+				actions[agent_id] = 1
 
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
