@@ -2,7 +2,7 @@ import numpy as np
 
 from src.env import parallel_env
 
-env = parallel_env(render_mode="human", seed=123, map_size=40)
+env = parallel_env(render_mode="human", seed=123, map_size=80, n_humans=20, n_yautja=3)
 obs, infos = env.reset(seed=123)
 
 inner = env.unwrapped

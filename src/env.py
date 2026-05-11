@@ -72,10 +72,10 @@ DEFAULT_ENV_CONFIG = {
 	"obstacles": {"foliage_density": 0.15, "rock_density": 0.05},
 	"extraction": {
 		"zone_size": 3,
-		"zone_count": 4,
+		"zone_count": 2,
 		"stay_steps": 4,
-		"inactive_steps": 50,
-		"active_steps": 50,
+		"inactive_steps": 0,
+		"active_steps": 250,
 		"global_reward": 10.0,
 		"flare_radius": 20,
 	},
@@ -573,23 +573,27 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			yautja_pos.append((x, y))
 		env.add_agents(handles[0], method="custom", pos=yautja_pos)
 
-		h_start_x = max(1, map_size // 6)
-		h_start_y = max(1, map_size // 6)
-		h_side = int(math.ceil(math.sqrt(self.n_humans)))
-		human_pos = []
-		for i in range(self.n_humans):
-			x = h_start_x + (i % h_side)
-			y = h_start_y + (i // h_side)
-			human_pos.append((x, y))
+		border_margin = 1
+		border_positions = []
+
+		for x in range(border_margin, map_size - border_margin):
+			border_positions.append((x, border_margin))                  # left border
+			border_positions.append((x, map_size - 1 - border_margin))   # right border
+
+		for y in range(border_margin + 1, map_size - border_margin - 1):
+			border_positions.append((border_margin, y))                  # top border
+			border_positions.append((map_size - 1 - border_margin, y))   # bottom border
+
+		self.rng.shuffle(border_positions)
+		human_pos = border_positions[:self.n_humans]
+
 		env.add_agents(handles[1], method="custom", pos=human_pos)
 
+		reserved_pos = set(yautja_pos) | set(human_pos)
 		for x in range(map_size):
 			for y in range(map_size):
-				if h_start_x <= x < h_start_x + h_side and h_start_y <= y < h_start_y + h_side:
+				if (x, y) in reserved_pos:
 					continue
-				if y_start_x <= x < y_start_x + y_side and y_start_y <= y < y_start_y + y_side:
-					continue
-
 				roll = self.rng.random()
 				if roll < self.env_cfg["obstacles"]["foliage_density"]:
 					self.foliage_pos.add((x, y))
