@@ -12,3 +12,5 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+### Run pre-trained models (both DQN and MADDPG when available)
+- example: `python run.py --episodes 5 --max-steps 500`

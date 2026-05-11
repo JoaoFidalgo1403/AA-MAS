@@ -294,6 +294,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.medicomp_stay: Dict[str, int] = {}
 		self.extraction_counters: Dict[str, int] = {}
 		self.extracted_agents: set[str] = set()
+		self.last_extracted: List[str] = []
 		self.elapsed_steps = 0
 
 		names = ["yautja", "human"]
@@ -379,6 +380,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.medicomp_stay.clear()
 		self.extraction_counters = {agent: 0 for agent in self.agents if "human" in agent}
 		self.extracted_agents.clear()
+		self.last_extracted = []
 		self.noise_events.clear()
 		self.active_zone_index = None
 		self.zone_cycle_index = 0
@@ -517,8 +519,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				else:
 					self.medicomp_stay[agent_id] = 0
 
+		self.last_extracted = []
 		extracted = self._apply_extraction(rewards)
 		if extracted:
+			self.last_extracted = list(extracted)
 			apply_extraction_rewards(
 				rewards,
 				extracted_agents=extracted,
