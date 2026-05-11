@@ -502,13 +502,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					if self.PLASMA_BREAKS_CLOAK and agent_id in self.cloaked_agents:
 						self.cloaked_agents.discard(agent_id)
 						self.cloak_cooldowns[agent_id] = self.CLOAK_COOLDOWN_MAX
-				actions[agent_id] = 1
+				actions[agent_id] = 0
 
 			elif action == self.CLOAK_ACTION_ID:
 				if agent_id not in self.cloaked_agents and self.cloak_cooldowns.get(agent_id, 0) == 0:
 					self.cloaked_agents.add(agent_id)
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
-				actions[agent_id] = 1
+				actions[agent_id] = 0
 
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
@@ -711,8 +711,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if dist <= self.CLOAK_REVEAL_DISTANCE:
 					continue
 
-				r = center + (y_pos[0] - human_pos[0])
-				c = center + (y_pos[1] - human_pos[1])
+				r = center + (y_pos[1] - human_pos[1])
+				c = center + (y_pos[0] - human_pos[0])
 				if 0 <= r < obs.shape[0] and 0 <= c < obs.shape[1]:
 					obs[r, c, :] = 0
 

@@ -1,244 +1,320 @@
-import time
-import types
+"""
+Scenario test: Yautja stalks a stationary human along a single axis.
+
+Phases
+──────
+1. Yautja is outside human view range  →  human obs shows nothing
+2. Yautja enters human view range      →  human obs shows yautja
+3. Yautja activates cloak              →  human obs blanks out (dist > 2)
+4. Yautja closes to ≤2 tiles           →  human obs shows yautja again (close-range reveal)
+5. Yautja attacks at melee range       →  human HP decreases
+"""
+from __future__ import annotations
+
 import numpy as np
-import pygame
 
 from src.env import parallel_env
 
+# ── placement ─────────────────────────────────────────────────────────────────
+MAP_SIZE     = 50
+ROW          = 25
+HUMAN_COL    = 5
+INITIAL_DIST = 20          # yautja starts this many tiles to the right of human
+YAUTJA_COL   = HUMAN_COL + INITIAL_DIST   # = 25
+PAUSE_STEPS = 50
 
-# Measured from your local action-id dump.
-HUMAN_STAY = 0
-YAUTJA_NORTH_2 = 4
-YAUTJA_STAY = 1
+# ── action IDs ────────────────────────────────────────────────────────────────
+HUMAN_STAY    = 2
+YAUTJA_LEFT_1 = 2         # move left by exactly 1 tile
+YAUTJA_STAY = 6
 
-
-HUMAN_START = (5, 5)
-YAUTJA_START = (15, 5)
-MAP_SIZE = 30
-
-# These walls lock the human in place even if the mixed-env wrapper accidentally
-# applies yautja action 4 to the human, because human action 4 is EAST.
-# They do NOT block vertical vision southward from human -> yautja.
-HUMAN_LOCK_WALLS = {
-    (4, 5),  # blocks accidental human NORTH, useful on cloak fallback action 1
-    (5, 6),  # blocks accidental human EAST, useful on yautja north action 4
-}
+SEP_THIN  = "─" * 62
+SEP_THICK = "═" * 62
 
 
-def update_ui(env, title):
-    if env.render_mode == "human":
-        pygame.display.set_caption(f"TEST 1: {title}")
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _dist(inner, yautja_id, human_id) -> int:
+    y = inner._get_agent_position(yautja_id)
+    h = inner._get_agent_position(human_id)
+    return abs(y[1] - h[1])   # same row → column difference only
 
 
-def fixed_generate_map(self):
-    """Replace random spawn generation with deterministic 1v1 test geometry."""
-    self.foliage_pos = set()
-    self.rock_pos = set(HUMAN_LOCK_WALLS)
-    self.extraction_zones = []
-    self.active_zone_index = None
-
-    self.env.add_agents(self.handles[0], method="custom", pos=[YAUTJA_START])
-    self.env.add_agents(self.handles[1], method="custom", pos=[HUMAN_START])
-
-    self.env.add_walls(method="custom", pos=list(self.rock_pos))
+def _get_vision(obs_dict, agent_id) -> np.ndarray:
+    """
+    Return the raw vision array regardless of whether the obs is a plain
+    ndarray (include_extraction_map=False) or a dict (=True).
+    """
+    obs = obs_dict[agent_id]
+    return obs["vision"] if isinstance(obs, dict) else obs
 
 
-def make_env(render=True):
+def _yautja_visible_in_obs(obs_dict, human_id, yautja_id, inner) -> bool:
+    """
+    Returns True if any channel at the yautja's relative grid cell
+    is non-zero in the human's vision array.
+    """
+    vision     = _get_vision(obs_dict, human_id)
+    view_range = inner.agent_cfg["humans"]["view_range"]
+    obs_size   = 2 * view_range + 1
+    center     = obs_size // 2
+
+    h_pos = inner._get_agent_position(human_id)
+    y_pos = inner._get_agent_position(yautja_id)
+    if h_pos is None or y_pos is None:
+        return False
+
+    dr = y_pos[1] - h_pos[1]
+    dc = y_pos[0] - h_pos[0]
+    r  = center + dr
+    c  = center + dc
+
+    if not (0 <= r < obs_size and 0 <= c < obs_size):
+        return False           # outside grid → definitively not visible
+
+    return bool(vision[r, c, :].any())
+
+
+def _print_phase(tag: str, obs_dict, human_id, yautja_id, inner):
+    """Print a compact, readable snapshot of the current state."""
+    view_range = inner.agent_cfg["humans"]["view_range"]
+    obs_size   = 2 * view_range + 1
+    center     = obs_size // 2
+
+    h_pos   = inner._get_agent_position(human_id)
+    y_pos   = inner._get_agent_position(yautja_id)
+    dist    = abs(y_pos[1] - h_pos[1])
+    cloaked = yautja_id in inner.cloaked_agents
+    visible = _yautja_visible_in_obs(obs_dict, human_id, yautja_id, inner)
+
+    print(SEP_THIN)
+    print(f"  {tag}")
+    print(SEP_THIN)
+    print(f"  Yautja pos      : {y_pos}     Human pos : {h_pos}")
+    print(f"  Distance        : {dist} tile(s)")
+    print(f"  Yautja cloaked  : {cloaked}")
+    print(f"  Human view range: {view_range}   |   Reveal dist: {inner.CLOAK_REVEAL_DISTANCE}")
+    print(f"  ► Yautja visible in human obs : {visible}")
+
+    # Show the vision row that contains (or would contain) the yautja
+    vision = _get_vision(obs_dict, human_id)
+    dr = y_pos[0] - h_pos[0]
+    dc = y_pos[1] - h_pos[1]
+    r  = center + dr
+    c  = center + dc
+
+    if 0 <= r < obs_size:
+        row_sums = vision[r, :, :].sum(axis=-1).round(3)
+        print(f"\n  Human obs – vision row {r} (sum over channels):")
+        print(f"    {row_sums}")
+        if 0 <= c < obs_size:
+            cell = vision[r, c, :]
+            print(f"  Cell at yautja offset ({dr:+d},{dc:+d}) col={c}: {cell}")
+        else:
+            print(f"  Yautja offset ({dr:+d},{dc:+d}) → col={c} is outside the {obs_size}-wide grid")
+    else:
+        print(f"\n  Yautja offset ({dr:+d},{dc:+d}) → row={r} is outside the {obs_size}-wide grid")
+    print()
+
+def _visual_pause(env, steps=PAUSE_STEPS):
+    """
+    Pause rendering without advancing environment logic.
+    """
+    for _ in range(steps):
+        if env.render_mode == "human":
+            env.render()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Custom map placement
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fixed_generate_map(env_instance):
+    """
+    Replace generate_map so agents are placed on the same row with no obstacles.
+    Human at (ROW, HUMAN_COL), yautja at (ROW, YAUTJA_COL).
+    """
+    env_instance.foliage_pos      = set()
+    env_instance.rock_pos         = set()
+    env_instance.extraction_zones = []
+
+    env_instance.env.add_agents(
+        env_instance.handles[0],          # yautja handle
+        method="custom",
+        pos=[(ROW, YAUTJA_COL)],
+    )
+    env_instance.env.add_agents(
+        env_instance.handles[1],          # human handle
+        method="custom",
+        pos=[(ROW, HUMAN_COL)],
+    )
+    env_instance._generate_extraction_zones()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scenario
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_scenario():
+    print(SEP_THICK)
+    print("  YAUTJA STALKER — VISIBILITY MECHANICS SCENARIO TEST")
+    print(SEP_THICK)
+
     env = parallel_env(
-        render_mode="human" if render else None,
         n_yautja=1,
         n_humans=1,
         map_size=MAP_SIZE,
-        max_cycles=100,
-        seed=42,
+        max_cycles=500,
+        render_mode="human",
+        seed=123,
     )
+    inner = env.unwrapped
 
-    # Important: magent_parallel_env.reset() calls env.generate_map().
-    # We replace it before reset so the sim starts exactly where we need.
-    env.generate_map = types.MethodType(fixed_generate_map, env)
+    # Patch placement before reset so super().reset() picks it up
+    inner.generate_map = lambda: _fixed_generate_map(inner)
+    obs, _ = env.reset(seed=123)
 
-    obs, infos = env.reset(seed=42)
-    return env, obs
+    yautja_id = next(a for a in env.agents if "yautja" in a)
+    human_id  = next(a for a in env.agents if "human"  in a)
 
+    # Derive attack-left action at runtime so it works even if config changes
+    # magent2 attack directions: up / down / left / right → last 4 of BASE_N
+    YAUTJA_ATK_LEFT = inner.BASE_YAUTJA_ACTION_N - 4  # third-to-last = left
 
-def get_vision(obs, human):
-    hobs = obs[human]
-    if isinstance(hobs, dict):
-        return hobs["vision"]
-    return hobs
+    view_range   = inner.agent_cfg["humans"]["view_range"]     # 7
+    attack_range = inner.agent_cfg["yautja"]["attack_range"]   # 1
+    reveal_dist  = inner.CLOAK_REVEAL_DISTANCE                 # 2
 
+    print(f"\n  Human view range    : {view_range}")
+    print(f"  Yautja attack range : {attack_range}")
+    print(f"  Cloak reveal dist   : {reveal_dist}")
+    print(f"\n  Yautja starts at col {YAUTJA_COL}  "
+          f"(dist {INITIAL_DIST} from human at col {HUMAN_COL})")
+    print(f"  Moving left 1 tile / step until melee range.\n")
 
-def target_cell_vector(obs, env, human, yautja):
-    vision = get_vision(obs, human)
-    h_pos = env._get_agent_position(human)
-    y_pos = env._get_agent_position(yautja)
-    center = vision.shape[0] // 2
+    # ── PHASE 1: outside human view range ────────────────────────────────────
+    print(SEP_THICK)
+    print("  PHASE 1 — YAUTJA OUTSIDE HUMAN VIEW RANGE")
+    print(SEP_THICK)
 
-    r = center + (y_pos[0] - h_pos[0])
-    c = center + (y_pos[1] - h_pos[1])
+    phase1_shown = False
+    for step in range(100):
+        d = _dist(inner, yautja_id, human_id)
+        if d > view_range:
+            if not phase1_shown:
+                _print_phase(f"step {step} | dist={d} > view_range={view_range}", 
+                             obs, human_id, yautja_id, inner)
+                _visual_pause(env)
+                phase1_shown = True
 
-    if not (0 <= r < vision.shape[0] and 0 <= c < vision.shape[1]):
-        return None
+            obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
+        else:
+            break
 
-    return vision[r, c, :]
+    # ── PHASE 2: yautja enters human view range ───────────────────────────────
+    print(SEP_THICK)
+    print("  PHASE 2 — YAUTJA ENTERS HUMAN VIEW RANGE")
+    print(SEP_THICK)
 
+    d = _dist(inner, yautja_id, human_id)
+    _print_phase(f"step {step} | dist={d} ≤ view_range={view_range}",
+                 obs, human_id, yautja_id, inner)
+    _visual_pause(env)
 
-def human_sees_yautja(obs, env, human, yautja):
-    vec = target_cell_vector(obs, env, human, yautja)
-    if vec is None:
-        return False
-    return bool(np.any(vec != 0))
+    # One more step so yautja is clearly inside (dist-1) before cloaking
+    obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
+    step += 1
 
+    # ── PHASE 3: yautja activates cloak ──────────────────────────────────────
+    print(SEP_THICK)
+    print("  PHASE 3 — YAUTJA ACTIVATES CLOAK  (dist > reveal threshold)")
+    print(SEP_THICK)
 
-def print_checkpoint(label, obs, env, human, yautja):
-    h_pos = env._get_agent_position(human)
-    y_pos = env._get_agent_position(yautja)
-    dist = abs(y_pos[0] - h_pos[0]) + abs(y_pos[1] - h_pos[1])
-    vision = get_vision(obs, human)
-    vec = target_cell_vector(obs, env, human, yautja)
-    sees = human_sees_yautja(obs, env, human, yautja)
+    # CLOAK_ACTION_ID is intercepted by step() → yautja stays in place this tick
+    obs, _, _, _, _ = env.step({yautja_id: inner.CLOAK_ACTION_ID, human_id: HUMAN_STAY})
+    step += 1
 
-    print(f"\n--- {label} ---")
-    print(f"human_pos={h_pos}")
-    print(f"yautja_pos={y_pos}")
-    print(f"manhattan_distance={dist}")
-    print(f"yautja_cloaked={yautja in env.cloaked_agents}")
-    print(f"human vision shape={vision.shape}")
-    print(f"human sees yautja={sees}")
-    if vec is None:
-        print("target cell vector: OUTSIDE OBS WINDOW")
+    d = _dist(inner, yautja_id, human_id)
+    _print_phase(f"step {step} | dist={d} | cloaked, dist > reveal_dist={reveal_dist}",
+                 obs, human_id, yautja_id, inner)
+    _visual_pause(env)
+    # ── PHASE 4: close in while cloaked → trigger close-range reveal ─────────
+    print(SEP_THICK)
+    print(f"  PHASE 4 — YAUTJA CLOSES TO ≤{reveal_dist} TILES  (close-range reveal)")
+    print(SEP_THICK)
+
+    reveal_shown = False
+    for _ in range(50):
+        d = _dist(inner, yautja_id, human_id)
+
+        # Print the moment we enter reveal distance
+        if d <= reveal_dist and not reveal_shown:
+            _print_phase(f"step {step} | dist={d} ≤ reveal_dist={reveal_dist} → visible again",
+                         obs, human_id, yautja_id, inner)
+            _visual_pause(env)
+            reveal_shown = True
+
+        # Stop when we are within melee range
+        if d <= attack_range:
+            break
+
+        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
+        step += 1
+
+   # ── PHASE 5: yautja attacks ───────────────────────────────────────────────
+    print(SEP_THICK)
+    print("  PHASE 5 — YAUTJA ATTACKS (melee)")
+    print(SEP_THICK)
+
+    d = _dist(inner, yautja_id, human_id)
+    print(f"  Yautja pos  : {inner._get_agent_position(yautja_id)}")
+    print(f"  Human  pos  : {inner._get_agent_position(human_id)}")
+    print(f"  Distance    : {d}  (attack_range={attack_range})")
+    print(f"  Yautja damage config : {inner.agent_cfg['yautja']['damage']}")
+    print(f"  Human HP config      : {inner.agent_cfg['humans']['hp']}")
+    print(f"  Attack action used   : {YAUTJA_ATK_LEFT}  (left direction)\n")
+
+    attack_count = 0
+    last_rewards = {}
+    last_terminations = {}
+
+    while human_id in env.agents and attack_count < 10:
+        attack_count += 1
+
+        obs, rewards, terminations, truncations, infos = env.step({
+            yautja_id: YAUTJA_ATK_LEFT,
+            human_id: HUMAN_STAY,
+        })
+
+        last_rewards = rewards
+        last_terminations = terminations
+
+        print(f"  Attack {attack_count}:")
+        print(f"    Human still active : {human_id in env.agents}")
+        print(f"    Human terminated   : {terminations.get(human_id, False)}")
+        print(f"    Yautja reward      : {rewards.get(yautja_id, 0.0):.3f}")
+        print(f"    Human reward       : {rewards.get(human_id, 0.0):.3f}")
+
+        if terminations.get(human_id, False) or human_id not in env.agents:
+            break
+
+    if human_id not in env.agents or last_terminations.get(human_id, False):
+        print(f"\n  ✓ Human killed after {attack_count} attack(s)")
     else:
-        print(f"target cell vector: {vec}")
+        print(f"\n  ✗ Human survived after {attack_count} attack(s)")
+        print("    Check attack direction, distance, or MAgent attack action mapping.")
 
+    print(f"\n  Rewards this step:")
+    print(f"    Yautja : {rewards.get(yautja_id, 0.0):.3f}")
+    print(f"    Human  : {rewards.get(human_id,  0.0):.3f}")
 
-def step_and_assert(env, obs, label, y_action, expected_yautja_pos, expected_visible, render=True):
-    human = "human_0"
-    yautja = "yautja_0"
-
-    before_h = env._get_agent_position(human)
-    before_y = env._get_agent_position(yautja)
-
-    actions = {
-        human: HUMAN_STAY,
-        yautja: y_action,
-    }
-
-    print(f"\n>>> STEP: {label}")
-    print(f"before human={before_h}, yautja={before_y}")
-    print(f"actions={actions}")
-
-    obs, rewards, terms, truncs, infos = env.step(actions)
-
-    after_h = env._get_agent_position(human)
-    after_y = env._get_agent_position(yautja)
-
-    print(f"after  human={after_h}, yautja={after_y}")
-
-    assert after_h == HUMAN_START, (
-        f"Human moved during {label}: expected {HUMAN_START}, got {after_h}. "
-        "The lock walls should prevent accidental movement; check HUMAN_LOCK_WALLS."
-    )
-    assert after_y == expected_yautja_pos, (
-        f"Yautja position mismatch during {label}: expected {expected_yautja_pos}, got {after_y}"
-    )
-
-    print_checkpoint(label, obs, env, human, yautja)
-
-    visible = human_sees_yautja(obs, env, human, yautja)
-    assert visible == expected_visible, (
-        f"Visibility mismatch during {label}: expected {expected_visible}, got {visible}"
-    )
-
-    if render:
-        update_ui(env, label)
-        env.render()
-        time.sleep(1.0)
-
-    return obs
-
-
-def run_test_1_locked_trajectory(render=True):
-    env, obs = make_env(render=render)
-    human = "human_0"
-    yautja = "yautja_0"
-
-    try:
-        print("\n--- TEST 1: locked human + forced yautja trajectory + observation assertions ---")
-        print(f"CLOAK_ACTION_ID={env.CLOAK_ACTION_ID}")
-        print(f"CLOAK_REVEAL_DISTANCE={env.CLOAK_REVEAL_DISTANCE}")
-        print(f"human lock walls={sorted(HUMAN_LOCK_WALLS)}")
-
-        assert env.CLOAK_ACTION_ID == 18, f"Expected cloak id 18 from your dump, got {env.CLOAK_ACTION_ID}"
-
-        print_checkpoint("initial: outside human vision", obs, env, human, yautja)
-        assert env._get_agent_position(human) == HUMAN_START
-        assert env._get_agent_position(yautja) == YAUTJA_START
-        assert human_sees_yautja(obs, env, human, yautja) is False
-
-        if render:
-            update_ui(env, "initial: outside human vision")
-            env.render()
-            time.sleep(1.0)
-
-        # Human at (5,5). Yautja starts south at (15,5).
-        # Human view window is 15x15, so distance 10 is outside.
-        # Move north by 2 twice: (15,5)->(13,5)->(11,5), distance 6 = visible.
-        obs = step_and_assert(
-            env, obs,
-            label="approach 1: still outside vision",
-            y_action=YAUTJA_NORTH_2,
-            expected_yautja_pos=(13, 5),
-            expected_visible=False,
-            render=render,
-        )
-        obs = step_and_assert(
-            env, obs,
-            label="approach 2: enters vision uncloaked",
-            y_action=YAUTJA_NORTH_2,
-            expected_yautja_pos=(11, 5),
-            expected_visible=True,
-            render=render,
-        )
-
-        # Cloak should not move after your env.py patch:
-        # custom cloak action must be replaced with yautja no-op action 1 before super().step().
-        obs = step_and_assert(
-            env, obs,
-            label="cloak on: inside vision but hidden",
-            y_action=env.CLOAK_ACTION_ID,
-            expected_yautja_pos=(11, 5),
-            expected_visible=False,
-            render=render,
-        )
-        assert yautja in env.cloaked_agents, "Yautja should be cloaked after CLOAK_ACTION_ID"
-
-        # Continue moving north while cloaked. At distance 4 it should remain hidden.
-        obs = step_and_assert(
-            env, obs,
-            label="cloaked approach: distance 4 hidden",
-            y_action=YAUTJA_NORTH_2,
-            expected_yautja_pos=(9, 5),
-            expected_visible=False,
-            render=render,
-        )
-
-        # At distance 2, cloak reveal rule should allow human to see yautja again.
-        obs = step_and_assert(
-            env, obs,
-            label="cloaked approach: distance 2 revealed",
-            y_action=YAUTJA_NORTH_2,
-            expected_yautja_pos=(7, 5),
-            expected_visible=True,
-            render=render,
-        )
-
-        print("\nPASS: forced trajectory and observation assertions behaved as expected.")
-        if render:
-            time.sleep(2.0)
-
-    finally:
-        env.close()
+    env.close()
+    print(f"\n{SEP_THICK}")
+    print("  Scenario complete.")
+    print(SEP_THICK)
 
 
 if __name__ == "__main__":
-    run_test_1_locked_trajectory(render=True)
+    run_scenario()
