@@ -17,15 +17,15 @@ from src.env import parallel_env
 
 # ── placement ─────────────────────────────────────────────────────────────────
 MAP_SIZE     = 50
-ROW          = 25
-HUMAN_COL    = 5
+Y_COORD          = 25
+HUMAN_X_COORD    = 5
 INITIAL_DIST = 20          # yautja starts this many tiles to the right of human
-YAUTJA_COL   = HUMAN_COL + INITIAL_DIST   # = 25
+YAUTJA_X_COORD   = HUMAN_X_COORD + INITIAL_DIST   # = 25
 PAUSE_STEPS = 50
 
 # ── action IDs ────────────────────────────────────────────────────────────────
 HUMAN_STAY    = 2
-YAUTJA_LEFT_1 = 2         # move left by exactly 1 tile
+YAUTJA_LEFT_1 = 5         # move left by exactly 1 tile
 YAUTJA_STAY = 6
 
 SEP_THIN  = "─" * 62
@@ -39,7 +39,7 @@ SEP_THICK = "═" * 62
 def _dist(inner, yautja_id, human_id) -> int:
     y = inner._get_agent_position(yautja_id)
     h = inner._get_agent_position(human_id)
-    return abs(y[1] - h[1])   # same row → column difference only
+    return abs(y[0] - h[0])   # same row → column (x) difference only
 
 
 def _get_vision(obs_dict, agent_id) -> np.ndarray:
@@ -66,15 +66,13 @@ def _yautja_visible_in_obs(obs_dict, human_id, yautja_id, inner) -> bool:
     if h_pos is None or y_pos is None:
         return False
 
-    dr = y_pos[1] - h_pos[1]
-    dc = y_pos[0] - h_pos[0]
-    r  = center + dr
-    c  = center + dc
+    col_off = center + (y_pos[0] - h_pos[0])  # x (col) delta → col offset in obs
+    row_off = center + (y_pos[1] - h_pos[1])  # y (row) delta → row offset in obs
 
-    if not (0 <= r < obs_size and 0 <= c < obs_size):
+    if not (0 <= row_off < obs_size and 0 <= col_off < obs_size):
         return False           # outside grid → definitively not visible
 
-    return bool(vision[r, c, :].any())
+    return bool(vision[row_off, col_off, :].any())
 
 
 def _print_phase(tag: str, obs_dict, human_id, yautja_id, inner):
@@ -85,7 +83,7 @@ def _print_phase(tag: str, obs_dict, human_id, yautja_id, inner):
 
     h_pos   = inner._get_agent_position(human_id)
     y_pos   = inner._get_agent_position(yautja_id)
-    dist    = abs(y_pos[1] - h_pos[1])
+    dist    = abs(y_pos[0] - h_pos[0])  # x (col) distance
     cloaked = yautja_id in inner.cloaked_agents
     visible = _yautja_visible_in_obs(obs_dict, human_id, yautja_id, inner)
 
@@ -98,25 +96,35 @@ def _print_phase(tag: str, obs_dict, human_id, yautja_id, inner):
     print(f"  Human view range: {view_range}   |   Reveal dist: {inner.CLOAK_REVEAL_DISTANCE}")
     print(f"  ► Yautja visible in human obs : {visible}")
 
-    # Show the vision row that contains (or would contain) the yautja
     vision = _get_vision(obs_dict, human_id)
-    dr = y_pos[0] - h_pos[0]
-    dc = y_pos[1] - h_pos[1]
-    r  = center + dr
-    c  = center + dc
 
-    if 0 <= r < obs_size:
-        row_sums = vision[r, :, :].sum(axis=-1).round(3)
-        print(f"\n  Human obs – vision row {r} (sum over channels):")
-        print(f"    {row_sums}")
-        if 0 <= c < obs_size:
-            cell = vision[r, c, :]
-            print(f"  Cell at yautja offset ({dr:+d},{dc:+d}) col={c}: {cell}")
-        else:
-            print(f"  Yautja offset ({dr:+d},{dc:+d}) → col={c} is outside the {obs_size}-wide grid")
-    else:
-        print(f"\n  Yautja offset ({dr:+d},{dc:+d}) → row={r} is outside the {obs_size}-wide grid")
+    col_off = center + (y_pos[0] - h_pos[0])  # x (col) delta → col offset in obs
+    row_off = center + (y_pos[1] - h_pos[1])  # y (row) delta → row offset in obs
+
+    print("\n  FULL HUMAN OBS (sum over channels)")
+    print("  rows = obs rows, cols = obs cols\n")
+
+    # Sum channels so each cell becomes a single scalar
+    obs_2d = vision.sum(axis=-1).round(3)
+
+    for rr in range(obs_2d.shape[0]):
+        row_str = " ".join(f"{v:5.1f}" for v in obs_2d[rr])
+        print(f"  r={rr:2d}: {row_str}")
+
     print()
+
+    # Also print the raw channel vector at the yautja cell
+    if 0 <= row_off < obs_size and 0 <= col_off < obs_size:
+        print(f"  Yautja relative offset: col={y_pos[0]-h_pos[0]:+d}, row={y_pos[1]-h_pos[1]:+d}")
+        print(f"  Matrix coord checked : (r={row_off}, c={col_off})")
+        print(f"  Raw channels there   : {vision[row_off, col_off, :]}")
+        print(f"  Cell sum             : {vision[row_off, col_off, :].sum()}")
+    else:
+        print(f"  Yautja outside obs grid at (r={row_off}, c={col_off}) → not visible")
+
+    print()
+
+
 
 def _visual_pause(env, steps=PAUSE_STEPS):
     """
@@ -134,7 +142,7 @@ def _visual_pause(env, steps=PAUSE_STEPS):
 def _fixed_generate_map(env_instance):
     """
     Replace generate_map so agents are placed on the same row with no obstacles.
-    Human at (ROW, HUMAN_COL), yautja at (ROW, YAUTJA_COL).
+    Human at (HUMAN_X_COORD, Y_COORD), yautja at (YAUTJA_X_COORD, Y_COORD).
     """
     env_instance.foliage_pos      = set()
     env_instance.rock_pos         = set()
@@ -143,12 +151,12 @@ def _fixed_generate_map(env_instance):
     env_instance.env.add_agents(
         env_instance.handles[0],          # yautja handle
         method="custom",
-        pos=[(ROW, YAUTJA_COL)],
+        pos=[(YAUTJA_X_COORD, Y_COORD)],  # (x, y) = (col, row)
     )
     env_instance.env.add_agents(
         env_instance.handles[1],          # human handle
         method="custom",
-        pos=[(ROW, HUMAN_COL)],
+        pos=[(HUMAN_X_COORD, Y_COORD)],   # (x, y) = (col, row)
     )
     env_instance._generate_extraction_zones()
 
@@ -179,10 +187,7 @@ def run_scenario():
     yautja_id = next(a for a in env.agents if "yautja" in a)
     human_id  = next(a for a in env.agents if "human"  in a)
 
-    # Derive attack-left action at runtime so it works even if config changes
-    # magent2 attack directions: up / down / left / right → last 4 of BASE_N
-    YAUTJA_ATK_LEFT = 13  # third-to-last = left
-
+    YAUTJA_ATK_LEFT = 14
     view_range   = inner.agent_cfg["humans"]["view_range"]     # 7
     attack_range = inner.agent_cfg["yautja"]["attack_range"]   # 1
     reveal_dist  = inner.CLOAK_REVEAL_DISTANCE                 # 2
@@ -190,8 +195,8 @@ def run_scenario():
     print(f"\n  Human view range    : {view_range}")
     print(f"  Yautja attack range : {attack_range}")
     print(f"  Cloak reveal dist   : {reveal_dist}")
-    print(f"\n  Yautja starts at col {YAUTJA_COL}  "
-          f"(dist {INITIAL_DIST} from human at col {HUMAN_COL})")
+    print(f"\n  Yautja starts at col {YAUTJA_X_COORD}  "
+          f"(dist {INITIAL_DIST} from human at col {HUMAN_X_COORD})")
     print(f"  Moving left 1 tile / step until melee range.\n")
 
     # ── PHASE 1: outside human view range ────────────────────────────────────
@@ -209,8 +214,7 @@ def run_scenario():
                 _visual_pause(env)
                 phase1_shown = True
 
-            if step == 1:
-                obs, _, _, _, _ = env.step({yautja_id: 18, human_id: HUMAN_STAY})
+            obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
         else:
             break
 

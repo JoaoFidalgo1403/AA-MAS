@@ -19,14 +19,14 @@ from .rewards import apply_extraction_rewards
 import pygame
 
 RENDER_COLORS = {
-    "background":     ( 20,  20,  20),
-    "foliage":        ( 34,  85,  34),
-    "rock":           ( 90,  80,  70),
-    "human":          ( 50, 130, 255),
-    "yautja":         (220,  50,  50),
-    "yautja_cloaked": ( 80,  80, 200),
-    "extraction_off": ( 60,  60,  60),
-    "extraction_on":  (255, 220,   0),
+	"background":     ( 20,  20,  20),
+	"foliage":        ( 34,  85,  34),
+	"rock":           ( 90,  80,  70),
+	"human":          ( 50, 130, 255),
+	"yautja":         (220,  50,  50),
+	"yautja_cloaked": ( 80,  80, 200),
+	"extraction_off": ( 60,  60,  60),
+	"extraction_on":  (255, 220,   0),
 }
 
 RENDER_CELL_SIZE = 16 
@@ -294,7 +294,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.medicomp_stay: Dict[str, int] = {}
 		self.extraction_counters: Dict[str, int] = {}
 		self.extracted_agents: set[str] = set()
-		self.last_extracted: List[str] = []
+		self.last_extracted = []
 		self.elapsed_steps = 0
 
 		names = ["yautja", "human"]
@@ -347,9 +347,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 						"noise": noise_space,
 					})
 
-		# ── Human extraction observation: 2 normalised floats (cx, cy) ──
-		# Shape=(2,) is the smallest possible footprint — far cheaper than
-		# the previous map_size×map_size channel.
+		# ── Human extraction observation: 2 normalised floats (cr, cc) ──
 		if human_agent is not None and self.include_extraction_map:
 			extraction_target_space = spaces.Box(
 				low=0.0,
@@ -436,12 +434,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		for (x, y) in self.foliage_pos:
 			pygame.draw.rect(surface, RENDER_COLORS["foliage"],
-							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE + offset,
+							(x * RENDER_CELL_SIZE, y * RENDER_CELL_SIZE + offset,
 							RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 		
 		for (x, y) in self.rock_pos:
 			pygame.draw.rect(surface, RENDER_COLORS["rock"],
-							(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE + offset,
+							(x * RENDER_CELL_SIZE, y * RENDER_CELL_SIZE + offset,
 							RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 
 		for idx, zone in enumerate(self.extraction_zones):
@@ -449,15 +447,15 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			color = RENDER_COLORS["extraction_on"] if active else RENDER_COLORS["extraction_off"]
 			for (x, y) in zone:
 				pygame.draw.rect(surface, color,
-								(y * RENDER_CELL_SIZE, x * RENDER_CELL_SIZE + offset,
+								(x * RENDER_CELL_SIZE, y * RENDER_CELL_SIZE + offset,
 								RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 
-		r = max(2, RENDER_CELL_SIZE // 2 - 1)
+		circle_radius = max(2, RENDER_CELL_SIZE // 2 - 1)
 		for agent_id in self.possible_agents:
 			pos = self._get_agent_position(agent_id)
 			if pos is None:
 				continue
-			x, y = pos
+			x, y = pos  # MAgent2 get_pos returns (x, y) = (col, row)
 			if "yautja" in agent_id:
 				color = (RENDER_COLORS["yautja_cloaked"]
 						if agent_id in self.cloaked_agents
@@ -465,9 +463,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			else:
 				color = RENDER_COLORS["human"]
 				
-			cx = y * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2
-			cy = x * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2 + offset
-			pygame.draw.circle(surface, color, (cx, cy), r)
+			cx = x * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2
+			cy = y * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2 + offset
+			pygame.draw.circle(surface, color, (cx, cy), circle_radius)
 
 		pygame.display.flip()
 		self._render_clock.tick(RENDER_FPS)
@@ -567,14 +565,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.extraction_zones = []
 
 		# 1. ── Yautja spawns in the centre ───────────────────────────────
-		y_start_x = map_size // 2
-		y_start_y = map_size // 2
+		y_start_r = map_size // 2
+		y_start_c = map_size // 2
 		y_side = int(math.ceil(math.sqrt(self.n_yautja)))
 		yautja_pos = []
 		for i in range(self.n_yautja):
-			x = y_start_x + (i % y_side)
-			y = y_start_y + (i // y_side)
-			yautja_pos.append((x, y))
+			row = y_start_r + (i % y_side)   # row  (y-axis)
+			col = y_start_c + (i // y_side)  # col  (x-axis)
+			yautja_pos.append((col, row))     # (x, y) = (col, row)
 		env.add_agents(handles[0], method="custom", pos=yautja_pos)
 
 		# 2. ── Humans spawn randomly inside the top-left 3×3 grid cell ──
@@ -591,7 +589,6 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		env.add_agents(handles[1], method="custom", pos=human_pos)
 
 		# 3. ── Generate Extraction Zones First ───────────────────────────
-		# We must generate these before obstacles so we know what spaces to clear
 		self._generate_extraction_zones()
 
 		# 4. ── Create Reservation Set (including extraction buffers) ─────
@@ -610,8 +607,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 							reserved_pos.add((bx, by))
 
 		# 5. ── Obstacles (Skipping reserved/extraction areas) ────────────
-		for x in range(map_size):
-			for y in range(map_size):
+		for y in range(map_size):
+			for x in range(map_size):
 				if (x, y) in reserved_pos:
 					continue
 				roll = self.rng.random()
@@ -629,22 +626,22 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		"""Place zone_count zones inside the bottom-right 3×3 grid cell."""
 		zones = []
 		cell = self.map_size // 3
-		# Bottom-right cell: x in [2*cell, map_size), y in [2*cell, map_size)
-		x_min = 2 * cell
-		y_min = 2 * cell
+		# Bottom-right cell: y in [2*cell, map_size), x in [2*cell, map_size)
+		r_min = 2 * cell
+		c_min = 2 * cell
 		margin = max(1, self.zone_size)
-		x_max = self.map_size - margin
-		y_max = self.map_size - margin
+		r_max = self.map_size - margin
+		c_max = self.map_size - margin
 
 		attempts = 0
 		while len(zones) < self.zone_count and attempts < self.zone_count * 20:
 			attempts += 1
-			x = int(self.rng.integers(x_min, x_max))
-			y = int(self.rng.integers(y_min, y_max))
+			r = int(self.rng.integers(r_min, r_max))  # row  (y-axis)
+			c = int(self.rng.integers(c_min, c_max))  # col  (x-axis)
 			zone = [
-				(x + dx, y + dy)
-				for dx in range(self.zone_size)
-				for dy in range(self.zone_size)
+				(c + dc, r + dr)  # (x, y) = (col, row) — matches MAgent2 convention
+				for dr in range(self.zone_size)
+				for dc in range(self.zone_size)
 			]
 			if zone:
 				zones.append(zone)
@@ -699,12 +696,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			view_size = obs.shape[0]
 			center = view_size // 2
 
-			for r in range(view_size):
-				for c in range(view_size):
-					gx = pos[0] + (r - center)
-					gy = pos[1] + (c - center)
+			for row in range(view_size):
+				for col in range(view_size):
+					gx = pos[0] + (col - center)  # world x (col) of this obs cell
+					gy = pos[1] + (row - center)  # world y (row) of this obs cell
 					if self._is_vision_blocked(pos, (gx, gy), is_thermal=is_thermal):
-						obs[r, c, :] = 0
+						obs[row, col, :] = 0
 		return observations
 
 	def _apply_cloak_mask(self, observations: Dict[str, np.ndarray]):
@@ -727,10 +724,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if dist <= self.CLOAK_REVEAL_DISTANCE:
 					continue
 
-				r = center + (y_pos[1] - human_pos[1])
-				c = center + (y_pos[0] - human_pos[0])
-				if 0 <= r < obs.shape[0] and 0 <= c < obs.shape[1]:
-					obs[r, c, :] = 0
+				col_off = center + (y_pos[0] - human_pos[0])  # x / col offset
+				row_off = center + (y_pos[1] - human_pos[1])  # y / row offset
+				if 0 <= row_off < obs.shape[0] and 0 <= col_off < obs.shape[1]:
+					obs[row_off, col_off, :] = 0
 
 		return observations
 
@@ -764,9 +761,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			n_pos = event["pos"]
 			radius = int(event.get("radius") or self.NOISE_RADIUS)
 			radius_sq = radius * radius
-			dx = n_pos[0] - y_pos[0]
-			dy = n_pos[1] - y_pos[1]
-			if dx * dx + dy * dy <= radius_sq:
+			dr = n_pos[0] - y_pos[0]
+			dc = n_pos[1] - y_pos[1]
+			if dr * dr + dc * dc <= radius_sq:
 				if 0 <= n_pos[0] < self.map_size and 0 <= n_pos[1] < self.map_size:
 					noise_map[n_pos[0], n_pos[1]] = 1.0
 
@@ -774,14 +771,15 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 	def _build_extraction_target(self) -> np.ndarray:
 		"""Return the normalised centroid of the active extraction zone as a
-		shape-(2,) float32 array: [cx / map_size, cy / map_size].
+		shape-(2,) float32 array: [cx / map_size, cy / map_size] where cx is
+		the x (col) centroid and cy is the y (row) centroid.
 		Returns [0, 0] when no zone is active (inactive phase)."""
 		if self.active_zone_index is None or not self.extraction_zones:
 			return np.zeros(2, dtype=np.float32)
 
 		zone = self.extraction_zones[self.active_zone_index]
-		cx = float(np.mean([pos[0] for pos in zone]))
-		cy = float(np.mean([pos[1] for pos in zone]))
+		cx = float(np.mean([pos[0] for pos in zone]))  # x / col centroid
+		cy = float(np.mean([pos[1] for pos in zone]))  # y / row centroid
 		return np.array([cx / self.map_size, cy / self.map_size], dtype=np.float32)
 
 	def _add_noise_event(self, pos: Tuple[int, int], radius_override: Optional[int] = None):
@@ -802,16 +800,16 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.noise_events = kept
 
 	def _is_vision_blocked(self, start: Tuple[int, int], end: Tuple[int, int], is_thermal: bool) -> bool:
-		x1, y1 = start
+		x1, y1 = start  # (x, y) = (col, row)
 		x2, y2 = end
 		steps = max(abs(x2 - x1), abs(y2 - y1))
 		if steps == 0:
 			return False
 
 		for i in range(1, steps):
-			curr_x = int(x1 + (x2 - x1) * (i / steps))
-			curr_y = int(y1 + (y2 - y1) * (i / steps))
-			pos = (curr_x, curr_y)
+			cx = int(x1 + (x2 - x1) * (i / steps))
+			cy = int(y1 + (y2 - y1) * (i / steps))
+			pos = (cx, cy)
 			if pos in self.rock_pos:
 				return True
 			if not is_thermal and pos in self.foliage_pos:
@@ -830,6 +828,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		for target_id in self.agents:
 			if "human" not in target_id:
 				continue
+
 			t_pos = self._get_agent_position(target_id)
 			if t_pos is None:
 				continue
