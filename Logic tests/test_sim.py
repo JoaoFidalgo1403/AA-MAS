@@ -181,7 +181,7 @@ def run_scenario():
 
     # Derive attack-left action at runtime so it works even if config changes
     # magent2 attack directions: up / down / left / right → last 4 of BASE_N
-    YAUTJA_ATK_LEFT = inner.BASE_YAUTJA_ACTION_N - 4  # third-to-last = left
+    YAUTJA_ATK_LEFT = 13  # third-to-last = left
 
     view_range   = inner.agent_cfg["humans"]["view_range"]     # 7
     attack_range = inner.agent_cfg["yautja"]["attack_range"]   # 1
@@ -209,7 +209,8 @@ def run_scenario():
                 _visual_pause(env)
                 phase1_shown = True
 
-            obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
+            if step == 1:
+                obs, _, _, _, _ = env.step({yautja_id: 18, human_id: HUMAN_STAY})
         else:
             break
 

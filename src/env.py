@@ -72,7 +72,7 @@ DEFAULT_ENV_CONFIG = {
 	"obstacles": {"foliage_density": 0.15, "rock_density": 0.05},
 	"extraction": {
 		"zone_size": 3,
-		"zone_count": 2,
+		"zone_count": 1,          # single extraction point
 		"stay_steps": 4,
 		"inactive_steps": 0,
 		"active_steps": 250,
@@ -347,18 +347,21 @@ class _parallel_env(magent_parallel_env, EzPickle):
 						"noise": noise_space,
 					})
 
+		# ── Human extraction observation: 2 normalised floats (cx, cy) ──
+		# Shape=(2,) is the smallest possible footprint — far cheaper than
+		# the previous map_size×map_size channel.
 		if human_agent is not None and self.include_extraction_map:
-			extraction_space = spaces.Box(
+			extraction_target_space = spaces.Box(
 				low=0.0,
 				high=1.0,
-				shape=self.NOISE_MAP_SHAPE,
+				shape=(2,),
 				dtype=np.float32,
 			)
 			for agent in self.agents:
 				if "human" in agent:
 					self.observation_spaces[agent] = spaces.Dict({
 						"vision": self.observation_spaces[agent],
-						"extraction": extraction_space,
+						"extraction_target": extraction_target_space,
 					})
 
 	def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None):
@@ -502,13 +505,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					if self.PLASMA_BREAKS_CLOAK and agent_id in self.cloaked_agents:
 						self.cloaked_agents.discard(agent_id)
 						self.cloak_cooldowns[agent_id] = self.CLOAK_COOLDOWN_MAX
-				actions[agent_id] = 0
+				actions[agent_id] = 6
 
 			elif action == self.CLOAK_ACTION_ID:
 				if agent_id not in self.cloaked_agents and self.cloak_cooldowns.get(agent_id, 0) == 0:
 					self.cloaked_agents.add(agent_id)
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
-				actions[agent_id] = 0
+				actions[agent_id] = 6
 
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
@@ -563,6 +566,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.rock_pos = set()
 		self.extraction_zones = []
 
+		# 1. ── Yautja spawns in the centre ───────────────────────────────
 		y_start_x = map_size // 2
 		y_start_y = map_size // 2
 		y_side = int(math.ceil(math.sqrt(self.n_yautja)))
@@ -573,23 +577,39 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			yautja_pos.append((x, y))
 		env.add_agents(handles[0], method="custom", pos=yautja_pos)
 
+		# 2. ── Humans spawn randomly inside the top-left 3×3 grid cell ──
+		cell = map_size // 3
 		border_margin = 1
-		border_positions = []
-
-		for x in range(border_margin, map_size - border_margin):
-			border_positions.append((x, border_margin))                  # left border
-			border_positions.append((x, map_size - 1 - border_margin))   # right border
-
-		for y in range(border_margin + 1, map_size - border_margin - 1):
-			border_positions.append((border_margin, y))                  # top border
-			border_positions.append((map_size - 1 - border_margin, y))   # bottom border
-
-		self.rng.shuffle(border_positions)
-		human_pos = border_positions[:self.n_humans]
-
+		candidate_positions = [
+			(x, y)
+			for x in range(border_margin, cell)
+			for y in range(border_margin, cell)
+			if (x, y) not in set(yautja_pos)
+		]
+		self.rng.shuffle(candidate_positions)
+		human_pos = candidate_positions[: self.n_humans]
 		env.add_agents(handles[1], method="custom", pos=human_pos)
 
+		# 3. ── Generate Extraction Zones First ───────────────────────────
+		# We must generate these before obstacles so we know what spaces to clear
+		self._generate_extraction_zones()
+
+		# 4. ── Create Reservation Set (including extraction buffers) ─────
 		reserved_pos = set(yautja_pos) | set(human_pos)
+
+		# Add extraction zones and their surrounding +1/+1 buffer to reserved positions
+		for zone in self.extraction_zones:
+			for (zx, zy) in zone:
+				# Loop from -1 to +1 around every cell in the extraction zone
+				for dx in range(-1, 2):
+					for dy in range(-1, 2):
+						bx = zx + dx
+						by = zy + dy
+						# Only reserve if it falls within the actual map boundaries
+						if 0 <= bx < map_size and 0 <= by < map_size:
+							reserved_pos.add((bx, by))
+
+		# 5. ── Obstacles (Skipping reserved/extraction areas) ────────────
 		for x in range(map_size):
 			for y in range(map_size):
 				if (x, y) in reserved_pos:
@@ -604,37 +624,29 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		if all_walls:
 			env.add_walls(method="custom", pos=all_walls)
 
-		self._generate_extraction_zones()
 
 	def _generate_extraction_zones(self):
+		"""Place zone_count zones inside the bottom-right 3×3 grid cell."""
 		zones = []
-		margin = max(2, self.zone_size + 1)
-		attempts = 0
+		cell = self.map_size // 3
+		# Bottom-right cell: x in [2*cell, map_size), y in [2*cell, map_size)
+		x_min = 2 * cell
+		y_min = 2 * cell
+		margin = max(1, self.zone_size)
+		x_max = self.map_size - margin
+		y_max = self.map_size - margin
 
+		attempts = 0
 		while len(zones) < self.zone_count and attempts < self.zone_count * 20:
 			attempts += 1
-			x = self.rng.integers(margin, self.map_size - margin)  # was: map_size - margin, map_size - 1
-			y = self.rng.integers(margin, self.map_size - margin)  # was: map_size - margin, map_size - 1
-			zone = []
-
-			for dx in range(self.zone_size):
-				for dy in range(self.zone_size):
-					pos = (x - dx, y - dy)
-					if pos in self.rock_pos:
-						continue
-					zone.append(pos)
-
+			x = int(self.rng.integers(x_min, x_max))
+			y = int(self.rng.integers(y_min, y_max))
+			zone = [
+				(x + dx, y + dy)
+				for dx in range(self.zone_size)
+				for dy in range(self.zone_size)
+			]
 			if zone:
-				zones.append(zone)
-
-			# reject if too close to an already-placed zone
-			min_spacing = self.zone_size * 3
-			too_close = any(
-				abs(x - zx) < min_spacing and abs(y - zy) < min_spacing
-				for existing in zones
-				for zx, zy in existing[:1]  # just check the anchor point
-			)
-			if zone and not too_close:
 				zones.append(zone)
 
 		self.extraction_zones = zones
@@ -723,7 +735,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return observations
 
 	def _augment_observations(self, observations: Dict[str, np.ndarray]):
-		extraction_map = self._build_extraction_map() if self.include_extraction_map else None
+		extraction_target = self._build_extraction_target() if self.include_extraction_map else None
 		updated: Dict[str, Any] = {}
 
 		for agent_id, obs in observations.items():
@@ -735,7 +747,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			elif "human" in agent_id and self.include_extraction_map:
 				updated[agent_id] = {
 					"vision": obs,
-					"extraction": extraction_map,
+					"extraction_target": extraction_target,
 				}
 			else:
 				updated[agent_id] = obs
@@ -760,18 +772,17 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		return noise_map
 
-	def _build_extraction_map(self) -> np.ndarray:
-		extraction_map = np.zeros(self.NOISE_MAP_SHAPE, dtype=np.float32)
-		if self.active_zone_index is None:
-			return extraction_map
+	def _build_extraction_target(self) -> np.ndarray:
+		"""Return the normalised centroid of the active extraction zone as a
+		shape-(2,) float32 array: [cx / map_size, cy / map_size].
+		Returns [0, 0] when no zone is active (inactive phase)."""
+		if self.active_zone_index is None or not self.extraction_zones:
+			return np.zeros(2, dtype=np.float32)
 
-		active_zone = self.extraction_zones[self.active_zone_index]
-		for x in range(self.map_size):
-			for y in range(self.map_size):
-				best = min(abs(x - zx) + abs(y - zy) for zx, zy in active_zone)
-				extraction_map[x, y] = 1.0 / (1.0 + best)
-
-		return extraction_map
+		zone = self.extraction_zones[self.active_zone_index]
+		cx = float(np.mean([pos[0] for pos in zone]))
+		cy = float(np.mean([pos[1] for pos in zone]))
+		return np.array([cx / self.map_size, cy / self.map_size], dtype=np.float32)
 
 	def _add_noise_event(self, pos: Tuple[int, int], radius_override: Optional[int] = None):
 		self.noise_events.append({
@@ -886,3 +897,29 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			self.env.remove_agents(handle, np.array([global_id], dtype=np.int32))
 		except Exception:
 			return
+
+	def print_action_mappings(self):
+		"""Prints the true MAgent2 backend action mappings for all groups."""
+		print("\n" + "="*50)
+		print("       MAGENT2 TRUE ACTION SPACE MAPPINGS")
+		print("="*50)
+		
+		# self.handles contains the internal group handles
+		# self.names maps to ['yautja', 'human']
+		for handle, name in zip(self.handles, self.names):
+			print(f"\n👉 Agent Type: {name.upper()}")
+			print("-" * 30)
+			
+			# Get the total number of actions the backend expects for this group
+			base_action_num = self.env.get_action_space(handle)[0]
+			
+			# Query MAgent2's backend description for each action ID
+			for action_id in range(base_action_num):
+				desc = self.env.get_action_desc(handle, action_id)
+				print(f"  ID {action_id:2d} : {desc}")
+				
+			# Hand-rolled custom actions added in your env.py
+			if name == "yautja":
+				print(f"  ID {self.PLASMA_ACTION_ID:2d} : [CUSTOM] Plasma Caster (Fire specialized range attack)")
+				print(f"  ID {self.CLOAK_ACTION_ID:2d} : [CUSTOM] Cloak Device (Toggle invisibility)")
+		print("="*50 + "\n")

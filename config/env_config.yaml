@@ -12,7 +12,7 @@ obstacles:
 
 extraction:
   zone_size: 3
-  zone_count: 2
+  zone_count: 1
   stay_steps: 4
   inactive_steps: 0
   active_steps: 250
