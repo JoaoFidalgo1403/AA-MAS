@@ -332,7 +332,22 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		if human_agent is not None:
 			self.HUMAN_BASE_ACTION_N = self.action_spaces[human_agent].n
-			self.HUMAN_ATTACK_ACTION_IDS = set(range(self.HUMAN_BASE_ACTION_N - 4, self.HUMAN_BASE_ACTION_N))
+			human_speed     = int(self.agent_cfg["humans"]["speed"])
+			human_atk_range = int(self.agent_cfg["humans"]["attack_range"])
+			
+			n_move_actions = sum(
+				1
+				for dx in range(-human_speed, human_speed + 1)
+				for dy in range(-human_speed, human_speed + 1)
+				if dx * dx + dy * dy <= human_speed * human_speed
+			)
+			n_attack_actions = sum(
+				1
+				for dx in range(-human_atk_range, human_atk_range + 1)
+				for dy in range(-human_atk_range, human_atk_range + 1)
+				if dx * dx + dy * dy <= human_atk_range * human_atk_range
+			) - 1  # Exclude the "attack self" action at (0, 0)
+			self.HUMAN_ATTACK_ACTION_IDS = set(range(n_move_actions, n_move_actions + n_attack_actions))
 		else:
 			self.HUMAN_BASE_ACTION_N = 0
 			self.HUMAN_ATTACK_ACTION_IDS = set()
