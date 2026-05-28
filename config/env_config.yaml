@@ -25,4 +25,4 @@ noise:
 
 channels:
   noise_map: true
-  extraction_map: false
+  extraction_map: true
