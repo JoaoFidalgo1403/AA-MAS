@@ -13,9 +13,10 @@ from src.env import parallel_env
 
 # ── PLACEMENT & SCENARIO CONSTANTS ──────────────────────────────────────────
 MAP_SIZE    = 80
-ROW         = 40
-YAUTJA_COL  = 40
-HUMAN_COL   = 37  # 3 tiles to the left
+ROW         = 40          # shared y (row) for both agents
+YAUTJA_COL  = 40          # x (col) of yautja
+HUMAN_COL   = 37          # x (col) of human — 3 tiles to the left of yautja
+WALL_COL    = 38          # x (col) of the vertical foliage barrier between them
 PAUSE_STEPS = 50
 
 # ── TRUE ACTION INTERFACES ──────────────────────────────────────────────────
@@ -25,8 +26,8 @@ YAUTJA_STAY      = 6     # Center point/Stay action
 HUMAN_FIRE_LEFT  = 5     # Fires gun, spawning tracking audio beacon
 
 # Custom Action IDs appended dynamically past the baseline engine
-PLASMA_ACTION_ID = 21   
-CLOAK_ACTION_ID  = 22   
+PLASMA_ACTION_ID = 21
+CLOAK_ACTION_ID  = 22
 
 SEP_THIN  = "─" * 62
 SEP_THICK = "═" * 62
@@ -54,31 +55,68 @@ def _print_phase_header(phase_name: str):
     print(SEP_THICK)
 
 
+def _agent_visible_in_obs(obs_dict, observer_id, target_id, inner) -> bool:
+    """
+    Returns True if any channel at the target's relative obs cell is non-zero
+    in the observer's vision array.
+
+    obs is indexed [row, col].
+    pos is (x, y) = (col, row) from MAgent2.
+    The relative offset from observer to target:
+        col_off = target_x - observer_x  →  obs col index = center + col_off
+        row_off = target_y - observer_y  →  obs row index = center + row_off
+    """
+    vision     = _get_vision(obs_dict, observer_id)
+    view_range = (vision.shape[0] - 1) // 2
+    obs_size   = 2 * view_range + 1
+    center     = obs_size // 2
+
+    obs_pos = inner._get_agent_position(observer_id)
+    tgt_pos = inner._get_agent_position(target_id)
+    if obs_pos is None or tgt_pos is None:
+        return False
+
+    col_off = center + (tgt_pos[0] - obs_pos[0])  # x (col) delta
+    row_off = center + (tgt_pos[1] - obs_pos[1])  # y (row) delta
+
+    if not (0 <= row_off < obs_size and 0 <= col_off < obs_size):
+        return False  # target outside obs grid
+
+    return bool(vision[row_off, col_off, :].any())
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Custom Map Configuration
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _fixed_generate_map(env_instance):
     """
-    Sets up an experimental foliage/wall field dividing the two targets:
-    - Yautja spawns on plain ground at (ROW, YAUTJA_COL) -> (40, 40)
-    - Human spawns behind a brush layout at (ROW, HUMAN_COL) -> (40, 37)
-    - Generates a vertical foliage barrier between them at Column 38.
+    Places agents on the same row with a vertical foliage barrier between them.
+      Yautja : (YAUTJA_COL, ROW) = (40, 40)  →  (x, y)
+      Human  : (HUMAN_COL,  ROW) = (37, 40)  →  (x, y)
+      Wall   : column WALL_COL=38, rows ROW-5 … ROW+5
     """
     env_instance.foliage_pos      = set()
     env_instance.rock_pos         = set()
     env_instance.extraction_zones = []
 
-    # Drop agent models into their respective handles
-    env_instance.env.add_agents(env_instance.handles[0], method="custom", pos=[(ROW, YAUTJA_COL)])
-    env_instance.env.add_agents(env_instance.handles[1], method="custom", pos=[(ROW, HUMAN_COL)])
-    
-    # Spawn a direct wall barrier and link it to both backend and visual render maps
-    for r in range(ROW - 5, ROW + 6):
-        # C++ simulation engine collision block
-        env_instance.env.add_walls(method="custom", pos=[(r, 38)])
-        # Pygame UI engine visual asset register
-        env_instance.foliage_pos.add((r, 38))
+    # Agent placement — pos tuples are (x, y) = (col, row)
+    env_instance.env.add_agents(
+        env_instance.handles[0],   # yautja
+        method="custom",
+        pos=[(YAUTJA_COL, ROW)],
+    )
+    env_instance.env.add_agents(
+        env_instance.handles[1],   # human
+        method="custom",
+        pos=[(HUMAN_COL, ROW)],
+    )
+
+    # Vertical foliage barrier at WALL_COL — pos tuples are (x, y)
+    wall_cells = [(WALL_COL, r) for r in range(ROW - 5, ROW + 6)]
+    env_instance.env.add_walls(method="custom", pos=wall_cells)
+    for cell in wall_cells:
+        env_instance.foliage_pos.add(cell)   # register for pygame render
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -107,119 +145,142 @@ def run_scenario():
     yautja_id = next(a for a in env.agents if "yautja" in a)
     human_id  = next(a for a in env.agents if "human"  in a)
 
-    # Cache original configuration limits
     human_view  = inner.agent_cfg["humans"]["view_range"]
     yautja_view = inner.agent_cfg["yautja"]["view_range"]
 
     print(f"\n  Human Baseline View Range  : {human_view}")
     print(f"  Yautja Thermal View Range  : {yautja_view}")
-    print(f"  Initial Agent Spacing Dist : {abs(YAUTJA_COL - HUMAN_COL)} tiles\n")
+    print(f"  Initial Agent Spacing Dist : {abs(YAUTJA_COL - HUMAN_COL)} tiles")
+    print(f"  Foliage wall at col {WALL_COL}, rows {ROW-5}–{ROW+5}\n")
 
     _visual_pause(env)
 
     # ── PHASE 1: Foliage Vision Disparity Test ───────────────────────────────
     _print_phase_header("PHASE 1 — FOLIAGE BLINDNESS VS. THERMAL TRACKING")
-    
-    human_sees_predator = False
-    if human_id in obs:
-        human_vision = _get_vision(obs, human_id)
-        # Check if anything shows up on the human's relative local sight matrix
-        if np.any(human_vision > 0):
-            human_sees_predator = True
 
-    # Thermal pass logic: Yautja bypasses dense foliage barriers completely
-    yautja_sees_human = True if yautja_id in obs else False
+    # Human should NOT see the yautja — foliage wall blocks normal vision
+    human_sees_yautja = _agent_visible_in_obs(obs, human_id, yautja_id, inner)
 
-    print(f"  Yautja Position : {inner._get_agent_position(yautja_id)}")
-    print(f"  Human Position  : {inner._get_agent_position(human_id)}")
+    # Yautja SHOULD see the human — thermal vision ignores foliage
+    yautja_sees_human = _agent_visible_in_obs(obs, yautja_id, human_id, inner)
+
+    print(f"  Yautja Position : {inner._get_agent_position(yautja_id)}   (x, y)")
+    print(f"  Human Position  : {inner._get_agent_position(human_id)}   (x, y)")
+    print(f"  Foliage wall    : col={WALL_COL}, between the two agents")
     print(SEP_THIN)
-    print(f"  ► Human Vision Blocked by Foliage Barrier : {not human_sees_predator}")
-    print(f"  ► Yautja Thermal Override Maintained     : {yautja_sees_human}")
+    print(f"  ► Human sees Yautja through foliage : {human_sees_yautja}  (expected: False)")
+    print(f"  ► Yautja sees Human through foliage : {yautja_sees_human}  (expected: True)")
+
+    if not human_sees_yautja and yautja_sees_human:
+        print("  ✓ Vision asymmetry confirmed — foliage blocks human, thermal ignores it.")
+    elif human_sees_yautja:
+        print("  ✗ Human should NOT see through foliage — check _apply_vision_rules.")
+    else:
+        print("  ✗ Yautja should see through foliage via thermal — check _apply_vision_rules.")
     print()
 
     _visual_pause(env)
 
     # ── PHASE 2: Movement & Positioning ──────────────────────────────────────
     _print_phase_header("PHASE 2 — YAUTJA CLOSES IN ADJACENT TO FOLIAGE")
-    
-    # Execute a step using our verified LEFT_1 action constant
+
     obs, rewards, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
-    
+
+    y_pos = inner._get_agent_position(yautja_id)
+    h_pos = inner._get_agent_position(human_id)
     print(f"  Action Executed : YAUTJA_LEFT_1 (ID: {YAUTJA_LEFT_1})")
-    print(f"  New Yautja Pos  : {inner._get_agent_position(yautja_id)}")
-    print(f"  Human Position  : {inner._get_agent_position(human_id)}")
+    print(f"  New Yautja Pos  : {y_pos}   (x, y)")
+    print(f"  Human Position  : {h_pos}   (x, y)")
+    print(f"  Distance to wall: {y_pos[0] - WALL_COL} tile(s) right of wall")
     print()
 
     _visual_pause(env)
 
     # ── PHASE 3: Human Firearm Attack Signature ──────────────────────────────
     _print_phase_header("PHASE 3 — HUMAN ATTACKS / FIRES RIFLE AT PREDATOR")
-    
-    # Human discharges rifle, injecting an audio footprint into the environment tracking arrays
+
+    yautja_max_hp = inner.agent_cfg["yautja"]["hp"]
+
+    # Sample Yautja HP from state grid before the human fires — indexed [x, y] = [col, row]
+    global_state_before = env.state()
+    y_pos_before = inner._get_agent_position(yautja_id)
+    yautja_hp_before = global_state_before[y_pos_before[0], y_pos_before[1], 2] * yautja_max_hp
+
     obs, rewards, _, _, _ = env.step({yautja_id: YAUTJA_STAY, human_id: HUMAN_FIRE_LEFT})
-    
+
+    # Sample Yautja HP after the step
+    global_state_after = env.state()
+    y_pos_after = inner._get_agent_position(yautja_id)
+    yautja_hp_after = global_state_after[y_pos_after[0], y_pos_after[1], 2] * yautja_max_hp
+
+    damage_to_yautja = max(0.0, yautja_hp_before - yautja_hp_after)
+
     noise_detected = False
     if yautja_id in obs:
         raw_yautja_obs = obs[yautja_id]
-        if isinstance(raw_yautja_obs, dict):
-            # Check the specialized acoustic noise grid layer
-            if np.sum(raw_yautja_obs["noise"]) > 0:
-                noise_detected = True
-        else:
-            noise_detected = True # Array layout fallback token pass
+        if isinstance(raw_yautja_obs, dict) and "noise" in raw_yautja_obs:
+            noise_detected = bool(np.sum(raw_yautja_obs["noise"]) > 0)
 
     print(f"  Action Executed : HUMAN_FIRE_LEFT (ID: {HUMAN_FIRE_LEFT})")
     print(f"  Human Step Reward Penalty       : {rewards.get(human_id, 0.0):.4f}")
-    print(f"  ► Yautja Array Audio Beacon Logged : {noise_detected}")
+    print(SEP_THIN)
+    print(f"  Yautja HP before : {yautja_hp_before:.1f} / {yautja_max_hp}")
+    print(f"  Yautja HP after  : {yautja_hp_after:.1f} / {yautja_max_hp}")
+    print(f"  Damage dealt to Yautja : {damage_to_yautja:.1f} HP")
+    if damage_to_yautja > 0:
+        print("  ✓ Human shot connected — Yautja took damage.")
+    else:
+        print("  ✗ No damage dealt — shot likely blocked by foliage wall or out of range.")
+    print(SEP_THIN)
+    print(f"  ► Yautja Noise Beacon Detected  : {noise_detected}  (expected: True)")
+    if noise_detected:
+        print("  ✓ Audio signature registered in Yautja noise map.")
+    else:
+        print("  ✗ No noise detected — check _add_noise_event and noise map channel.")
     print()
 
     _visual_pause(env)
 
-    # ── PHASE 4: Cannon Blaster Engagement ───────────────────────────────────
+    # ── PHASE 4: Plasma Caster Engagement ────────────────────────────────────
     _print_phase_header("PHASE 4 — YAUTJA DISCHARGES PLASMA CASTER")
-    
-    human_max_hp = 80
-    
-    # Sample state grid channel before firing weapon
-    global_state = env.state()
-    h_pos = inner._get_agent_position(human_id)
-    
-    if h_pos:
-        human_hp_start = global_state[h_pos[0], h_pos[1], 2] * human_max_hp
-    else:
-        human_hp_start = human_max_hp
 
-    print(f"  Target Starting Vitality Metrics : {human_hp_start:.1f} / {human_max_hp} HP")
-    print(f"  Firing Target Token Intercept ID : {PLASMA_ACTION_ID}")
+    human_max_hp = inner.agent_cfg["humans"]["hp"]
+
+    # Sample HP from state grid before firing.
+    # state() returns shape (map_size, map_size, channels); indexed [x, y] = [col, row].
+    global_state = env.state()
+    h_pos = inner._get_agent_position(human_id)  # (x, y) = (col, row)
+    human_hp_start = global_state[h_pos[0], h_pos[1], 2] * human_max_hp if h_pos else float(human_max_hp)
+
+    print(f"  Target Starting HP : {human_hp_start:.1f} / {human_max_hp}")
+    print(f"  Plasma Action ID   : {PLASMA_ACTION_ID}")
     print(SEP_THIN)
 
-    # Trigger custom Plasma Caster routine
     obs, rewards, terminations, _, _ = env.step({yautja_id: PLASMA_ACTION_ID, human_id: HUMAN_STAY})
 
-    # Sample state grid channel after blast processing completes
     global_state_after = env.state()
     if human_id in env.agents:
-        new_h_pos = inner._get_agent_position(human_id)
+        new_h_pos = inner._get_agent_position(human_id)  # (x, y) = (col, row)
         human_hp_end = global_state_after[new_h_pos[0], new_h_pos[1], 2] * human_max_hp
     else:
         human_hp_end = 0.0
 
     damage_dealt = max(0.0, human_hp_start - human_hp_end)
 
-    print(f"  Calculated Weapon Damage Output : {damage_dealt:.1f} HP")
-    print(f"  Human Elimination Termination   : {terminations.get(human_id, False)}")
-    print(f"  Yautja Step Reward Earned       : {rewards.get(yautja_id, 0.0):.2f}")
+    print(f"  Damage Dealt     : {damage_dealt:.1f} HP")
+    print(f"  Human terminated : {terminations.get(human_id, False)}")
+    print(f"  Yautja reward    : {rewards.get(yautja_id, 0.0):.2f}")
     print(SEP_THIN)
 
     if human_id not in env.agents or terminations.get(human_id, False):
-        print("  ✓ Success: Target Human completely obliterated by Plasma Cannon.")
+        print("  ✓ Target eliminated by Plasma Caster.")
     else:
-        print("  ✗ Warning: Target survived blast. Verify logic handlers.")
+        print("  ✗ Target survived — verify plasma range, damage, and action handler.")
     print()
 
     _visual_pause(env, steps=PAUSE_STEPS * 2)
     env.close()
-    
+
     print(SEP_THICK)
     print("  Scenario Complete.")
     print(SEP_THICK)
