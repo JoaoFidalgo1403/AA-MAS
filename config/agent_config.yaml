@@ -2,8 +2,8 @@ humans:
   hp: 80
   speed: 1
   damage: 5
-  view_range: 7
-  attack_range: 5
+  view_range: 4
+  attack_range: 3
   step_recover: 0.0
   step_reward: -0.01
   dead_penalty: -20.0
@@ -15,7 +15,7 @@ yautja:
   hp: 500
   speed: 2
   damage: 80
-  view_range: 15
+  view_range: 7
   attack_range: 1
   step_recover: 0.1
   step_reward: -0.005
