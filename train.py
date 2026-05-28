@@ -160,6 +160,12 @@ def train_dqn(args):
 
 		pbar.update(1)
 
+		if args.save_dir and args.checkpoint_interval > 0 and (episode + 1) % args.checkpoint_interval == 0:
+			checkpoint_dir = os.path.join(args.save_dir, "checkpoints", f"episode_{episode + 1:06d}")
+			os.makedirs(checkpoint_dir, exist_ok=True)
+			human_agent.save_checkpoint(os.path.join(checkpoint_dir, "human_dqn.pt"))
+			yautja_agent.save_checkpoint(os.path.join(checkpoint_dir, "yautja_dqn.pt"))
+
 	pbar.close()
 
 	if args.save_dir:
@@ -223,6 +229,7 @@ def train_maddpg(args):
 
 	total_steps = 0
 	learning_delay = args.learning_delay
+	next_checkpoint_step = args.checkpoint_interval if args.checkpoint_interval > 0 else None
 	pbar = default_progress_bar(args.max_steps)
 
 	while total_steps < args.max_steps:
@@ -245,6 +252,13 @@ def train_maddpg(args):
 			total_steps += args.num_envs
 			steps += args.num_envs
 			pbar.update(args.num_envs)
+
+			if args.save_dir and next_checkpoint_step is not None:
+				while total_steps >= next_checkpoint_step:
+					checkpoint_dir = os.path.join(args.save_dir, "checkpoints", f"step_{next_checkpoint_step:08d}")
+					os.makedirs(checkpoint_dir, exist_ok=True)
+					agent.save_checkpoint(os.path.join(checkpoint_dir, "maddpg_agent.pt"))
+					next_checkpoint_step += args.checkpoint_interval
 
 			if len(memory) >= agent.batch_size and memory.counter > learning_delay:
 				if agent.learn_step > args.num_envs:
@@ -304,6 +318,12 @@ def main():
 	parser.add_argument("--eps-end", type=float, default=0.05)
 	parser.add_argument("--eps-decay", type=float, default=25_000)
 	parser.add_argument("--log-interval", type=int, default=10)
+	parser.add_argument(
+		"--checkpoint-interval",
+		type=int,
+		default=0,
+		help="Snapshot cadence: episodes for DQN, steps for MADDPG. Use 0 to disable.",
+	)
 	parser.add_argument("--save-dir", type=str, default=None)
 	parser.add_argument("--snapshot-interval", type=int, default=0, help="Interval (steps for MADDPG / episodes for DQN) to save snapshot checkpoints. 0 disables snapshots.")
 	args = parser.parse_args()
