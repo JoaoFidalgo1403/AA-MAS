@@ -285,8 +285,15 @@ def run_scenario():
     last_rewards = {}
     last_terminations = {}
 
-    while human_id in env.agents and attack_count < 10:
-        attack_count += 1
+    while human_id in env.agents and attack_count < 11:
+        global_state = env.state()
+        h_pos = inner._get_agent_position(human_id)
+        if h_pos:
+            human_hp = global_state[h_pos[0], h_pos[1], 4] * inner.agent_cfg["humans"]["hp"]
+            print(f"    Human HP remaining : {human_hp:.1f} / {inner.agent_cfg['humans']['hp']}")
+
+            if human_hp > 0:
+                attack_count += 1
 
         obs, rewards, terminations, truncations, infos = env.step({
             yautja_id: YAUTJA_ATK_LEFT,

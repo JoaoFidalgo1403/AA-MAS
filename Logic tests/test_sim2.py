@@ -29,10 +29,6 @@ HUMAN_FIRE_UP  = 13     # Fires gun, spawning tracking audio beacon
 YAUTJA_UP_1      = 2     # Moves Yautja Up by 1 cell (Change to 4 if using cross-layout)
 YAUTJA_DOWN_1    = 10     # Moves Yautja Down by 1 cell (Change to 8 if using cross-layout)
 
-# Custom Action IDs appended dynamically past the baseline engine
-PLASMA_ACTION_ID = 21
-CLOAK_ACTION_ID  = 22
-
 SEP_THIN  = "─" * 62
 SEP_THICK = "═" * 62
 
@@ -269,18 +265,25 @@ def run_scenario():
 
     global_state = env.state()
     h_pos = inner._get_agent_position(human_id)
-    human_hp_start = global_state[h_pos[0], h_pos[1], 2] * human_max_hp if h_pos else float(human_max_hp)
+    human_hp_start = global_state[h_pos[0], h_pos[1], 4] * human_max_hp if h_pos else float(human_max_hp)
+
+
 
     print(f"  Target Starting HP : {human_hp_start:.1f} / {human_max_hp}")
-    print(f"  Plasma Action ID   : {PLASMA_ACTION_ID}")
+    print(f"  Plasma Action ID   : {inner.PLASMA_ACTION_ID}")
     print(SEP_THIN)
 
-    obs, rewards, terminations, _, _ = env.step({yautja_id: PLASMA_ACTION_ID, human_id: HUMAN_STAY})
+    obs, rewards, terminations, _, _ = env.step({yautja_id: 0, human_id: HUMAN_STAY})
+    obs, rewards, terminations, _, _ = env.step({yautja_id: 0, human_id: HUMAN_STAY})
+    obs, rewards, terminations, _, _ = env.step({yautja_id: 0, human_id: HUMAN_STAY})
+
+    obs, rewards, terminations, _, _ = env.step({yautja_id: inner.PLASMA_ACTION_ID, human_id: HUMAN_STAY})
+
 
     global_state_after = env.state()
     if human_id in env.agents:
         new_h_pos = inner._get_agent_position(human_id)
-        human_hp_end = global_state_after[new_h_pos[0], new_h_pos[1], 2] * human_max_hp
+        human_hp_end = global_state_after[new_h_pos[0], new_h_pos[1], 4] * human_max_hp
     else:
         human_hp_end = 0.0
 

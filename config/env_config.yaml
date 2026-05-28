@@ -24,5 +24,5 @@ noise:
   decay_steps: 1
 
 channels:
-  noise_map: false
+  noise_map: true
   extraction_map: false

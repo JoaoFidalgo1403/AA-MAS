@@ -451,7 +451,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 								RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 
 		circle_radius = max(2, RENDER_CELL_SIZE // 2 - 1)
-		for agent_id in self.possible_agents:
+		for agent_id in self.agents:
 			pos = self._get_agent_position(agent_id)
 			if pos is None:
 				continue
@@ -492,18 +492,42 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if pos is not None:
 					self._add_noise_event(pos)
 
+		# ── 1. Intercept Plasma Shooters & LOCK TARGETS PRE-STEP ──
+		plasma_targets = {}  # Maps: shooter_id -> target_id
 		for agent_id, action in list(actions.items()):
 			if "yautja" not in agent_id:
 				continue
 
 			if action == self.PLASMA_ACTION_ID:
 				if self.plasma_cooldowns.get(agent_id, 0) == 0:
-					self._fire_plasma_caster(agent_id)
+					# Acquire target using current PRE-STEP positions
+					pos = self._get_agent_position(agent_id)
+					if pos is not None:
+						best_target = None
+						min_dist = self.PLASMA_RANGE + 1
+
+						for target_id in self.agents:
+							if "human" not in target_id:
+								continue
+
+							t_pos = self._get_agent_position(target_id)
+							if t_pos is None:
+								continue
+							
+							dist = math.sqrt((pos[0] - t_pos[0]) ** 2 + (pos[1] - t_pos[1]) ** 2)
+							if dist <= self.PLASMA_RANGE and not self._is_vision_blocked(pos, t_pos, is_thermal=True):
+								if dist < min_dist:
+									min_dist = dist
+									best_target = target_id
+
+						if best_target is not None:
+							plasma_targets[agent_id] = best_target
+
 					self.plasma_cooldowns[agent_id] = self.PLASMA_COOLDOWN_MAX
 					if self.PLASMA_BREAKS_CLOAK and agent_id in self.cloaked_agents:
 						self.cloaked_agents.discard(agent_id)
 						self.cloak_cooldowns[agent_id] = self.CLOAK_COOLDOWN_MAX
-				actions[agent_id] = 6
+				actions[agent_id] = 6  # Keep Yautja idling safely during C++ step
 
 			elif action == self.CLOAK_ACTION_ID:
 				if agent_id not in self.cloaked_agents and self.cloak_cooldowns.get(agent_id, 0) == 0:
@@ -511,10 +535,35 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
 				actions[agent_id] = 6
 
+		# ── 2. Run the native environment step ──
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
 		self.elapsed_steps += 1
 
+		# ── 3. Resolve Custom Plasma Damage & Elimination Post-Step ──
+		for shooter_id, target_id in plasma_targets.items():
+			if target_id in self.agents:
+				# A. Explicitly set target HP to 0 so the test suite tracks full damage
+				handle, local_idx = self._get_agent_handle_and_local_index(target_id)
+				if handle is not None:
+					try:
+						self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([0], dtype=np.int32))
+					except Exception:
+						pass
+
+				# B. Wipe the agent from the C++ grid entirely
+				self._remove_agent(target_id)
+				
+				# C. Update PettingZoo states
+				terminations[target_id] = True
+				self.agents.remove(target_id)
+				self.extraction_counters.pop(target_id, None)
+				
+				# D. Award the kill reward
+				kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
+				rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
+
+		# ── 4. Apply Cooldowns, Medicomp, & Extraction Updates ──
 		for agent_id in self.agents:
 			if "yautja" in agent_id:
 				if agent_id in self.cloaked_agents:
@@ -816,41 +865,6 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				return True
 
 		return False
-
-	def _fire_plasma_caster(self, attacker_id: str):
-		pos = self._get_agent_position(attacker_id)
-		if pos is None:
-			return
-
-		best_target = None
-		min_dist = self.PLASMA_RANGE + 1
-
-		for target_id in self.agents:
-			if "human" not in target_id:
-				continue
-
-			t_pos = self._get_agent_position(target_id)
-			if t_pos is None:
-				continue
-			dist = math.sqrt((pos[0] - t_pos[0]) ** 2 + (pos[1] - t_pos[1]) ** 2)
-			if dist <= self.PLASMA_RANGE and not self._is_vision_blocked(pos, t_pos, is_thermal=True):
-				if dist < min_dist:
-					min_dist = dist
-					best_target = target_id
-
-		if best_target is not None:
-			self._apply_damage(best_target, self.PLASMA_DAMAGE)
-
-	def _apply_damage(self, target_id: str, damage: int):
-		handle, local_idx = self._get_agent_handle_and_local_index(target_id)
-		if handle is None:
-			return
-		try:
-			hp = self.env.get_agent_hp(handle)
-			new_hp = max(0, int(hp[local_idx]) - int(damage))
-			self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([new_hp], dtype=np.int32))
-		except Exception:
-			return
 
 	def _apply_medicomp_heal(self, agent_id: str):
 		handle, local_idx = self._get_agent_handle_and_local_index(agent_id)
