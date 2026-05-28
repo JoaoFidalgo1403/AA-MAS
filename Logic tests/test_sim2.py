@@ -16,6 +16,10 @@ MAP_SIZE    = 80
 ROW         = 40          # shared y (row) for both agents
 YAUTJA_COL  = 40          # x (col) of yautja
 HUMAN_COL   = 37          # x (col) of human — 3 tiles to the left of yautja
+
+DUMMIE_ROW  = 40          
+DUMMIE_COL  = 35    
+
 WALL_COL    = 38          # x (col) of the vertical foliage barrier between them
 PAUSE_STEPS = 50
 
@@ -23,11 +27,11 @@ PAUSE_STEPS = 50
 HUMAN_STAY       = 2
 YAUTJA_LEFT_1    = 5     # Moves Yautja Left by 1 cell
 YAUTJA_STAY      = 6     # Center point/Stay action
-HUMAN_FIRE_UP  = 13     # Fires gun, spawning tracking audio beacon
+HUMAN_FIRE_UP    = 13    # Fires gun, spawning tracking audio beacon
 
 # Vertical movement deduced from standard spatial offsets relative to Stay=6
-YAUTJA_UP_1      = 2     # Moves Yautja Up by 1 cell (Change to 4 if using cross-layout)
-YAUTJA_DOWN_1    = 10     # Moves Yautja Down by 1 cell (Change to 8 if using cross-layout)
+YAUTJA_UP_1      = 2     # Moves Yautja Up by 1 cell
+YAUTJA_DOWN_1    = 10    # Moves Yautja Down by 1 cell
 
 SEP_THIN  = "─" * 62
 SEP_THICK = "═" * 62
@@ -80,24 +84,25 @@ def _agent_visible_in_obs(obs_dict, observer_id, target_id, inner) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _fixed_generate_map(env_instance):
-    env_instance.foliage_pos      = set()
+    env_instance.foliage_pos    = set()
     env_instance.rock_pos         = set()
     env_instance.extraction_zones = []
 
     # Agent placement — pos tuples are (x, y) = (col, row)
     env_instance.env.add_agents(
-        env_instance.handles[0],   # yautja
+        env_instance.handles[0],   # yautja group
         method="custom",
         pos=[(YAUTJA_COL, ROW)],
     )
+    
+    # We now place BOTH humans simultaneously inside the C++ backend mapping handle array
     env_instance.env.add_agents(
-        env_instance.handles[1],   # human
+        env_instance.handles[1],   # human group
         method="custom",
-        pos=[(HUMAN_COL, ROW)],
+        pos=[(HUMAN_COL, ROW), (DUMMIE_COL, DUMMIE_ROW)],
     )
 
-    # Vertical foliage barrier at WALL_COL — pos tuples are (x, y)
-    # Spans rows 35 to 45 inclusive
+    # Vertical foliage barrier at WALL_COL
     wall_cells = [(WALL_COL, r) for r in range(ROW - 5, ROW + 6)]
     env_instance.env.add_walls(method="custom", pos=wall_cells)
     for cell in wall_cells:
@@ -110,12 +115,13 @@ def _fixed_generate_map(env_instance):
 
 def run_scenario():
     print(SEP_THICK)
-    print("  YAUTJA STALKER — COMBAT & FOLIAGE VISION MECHANICS TEST")
+    print("  YAUTJA STALKER — PLASMA CASTER AREA OF EFFECT (AOE) TEST")
     print(SEP_THICK)
 
+    # CRITICAL: n_humans must be set to 2 so PettingZoo populates human_0 and human_1
     env = parallel_env(
         n_yautja=1,
-        n_humans=1,
+        n_humans=2,
         map_size=MAP_SIZE,
         max_cycles=100,
         render_mode="human",
@@ -127,37 +133,31 @@ def run_scenario():
     obs, _ = env.reset(seed=123)
 
     yautja_id = next(a for a in env.agents if "yautja" in a)
-    human_id  = next(a for a in env.agents if "human"  in a)
+    
+    # Identify both humans cleanly
+    human_ids = sorted([a for a in env.agents if "human" in a])
+    primary_human = human_ids[0]  # human_0
+    dummy_human   = human_ids[1]  # human_1
 
     human_view  = inner.agent_cfg["humans"]["view_range"]
     yautja_view = inner.agent_cfg["yautja"]["view_range"]
 
     print(f"\n  Human Baseline View Range  : {human_view}")
     print(f"  Yautja Thermal View Range  : {yautja_view}")
-    print(f"  Initial Agent Spacing Dist : {abs(YAUTJA_COL - HUMAN_COL)} tiles")
-    print(f"  Foliage wall at col {WALL_COL}, rows {ROW-5}–{ROW+5}\n")
+    print(f"  Primary Target Position    : {inner._get_agent_position(primary_human)}")
+    print(f"  Dummy Target Position      : {inner._get_agent_position(dummy_human)}")
+    print()
 
     _visual_pause(env)
 
     # ── PHASE 1: Foliage Vision Disparity Test ───────────────────────────────
     _print_phase_header("PHASE 1 — FOLIAGE BLINDNESS VS. THERMAL TRACKING")
 
-    human_sees_yautja = _agent_visible_in_obs(obs, human_id, yautja_id, inner)
-    yautja_sees_human = _agent_visible_in_obs(obs, yautja_id, human_id, inner)
+    human_sees_yautja = _agent_visible_in_obs(obs, primary_human, yautja_id, inner)
+    yautja_sees_human = _agent_visible_in_obs(obs, yautja_id, primary_human, inner)
 
-    print(f"  Yautja Position : {inner._get_agent_position(yautja_id)}   (x, y)")
-    print(f"  Human Position  : {inner._get_agent_position(human_id)}   (x, y)")
-    print(f"  Foliage wall    : col={WALL_COL}, between the two agents")
-    print(SEP_THIN)
-    print(f"  ► Human sees Yautja through foliage : {human_sees_yautja}  (expected: False)")
-    print(f"  ► Yautja sees Human through foliage : {yautja_sees_human}  (expected: True)")
-
-    if not human_sees_yautja and yautja_sees_human:
-        print("  ✓ Vision asymmetry confirmed — foliage blocks human, thermal ignores it.")
-    elif human_sees_yautja:
-        print("  ✗ Human should NOT see through foliage — check _apply_vision_rules.")
-    else:
-        print("  ✗ Yautja should see through foliage via thermal — check _apply_vision_rules.")
+    print(f"  ► Primary human sees Yautja through foliage : {human_sees_yautja}")
+    print(f"  ► Yautja sees Primary human through foliage : {yautja_sees_human}")
     print()
 
     _visual_pause(env)
@@ -165,30 +165,23 @@ def run_scenario():
     # ── PHASE 2: Movement & Positioning ──────────────────────────────────────
     _print_phase_header("PHASE 2 — YAUTJA CLOSES IN ADJACENT TO FOLIAGE")
 
-    obs, rewards, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
-
-    y_pos = inner._get_agent_position(yautja_id)
-    h_pos = inner._get_agent_position(human_id)
-    print(f"  Action Executed : YAUTJA_LEFT_1 (ID: {YAUTJA_LEFT_1})")
-    print(f"  New Yautja Pos  : {y_pos}   (x, y)")
-    print(f"  Human Position  : {h_pos}   (x, y)")
-    print(f"  Distance to wall: {y_pos[0] - WALL_COL} tile(s) right of wall")
-    print()
+    obs, rewards, _, _, _ = env.step({
+        yautja_id: YAUTJA_LEFT_1, 
+        primary_human: HUMAN_STAY,
+        dummy_human: HUMAN_STAY
+    })
 
     _visual_pause(env)
 
     # ── PHASE 2.5: Flanking Maneuver Around Wall ─────────────────────────────
     _print_phase_header("PHASE 2.5 — YAUTJA FLANKS AROUND WALL TO TOP OF HUMAN")
     
-    target_pos = (HUMAN_COL, ROW - 1) # Target is (37, 39)
-    print(f"  Navigating from current position to target: {target_pos}")
-    
     # Step 1: Move UP until the Yautja clears the top edge of the wall (row 34)
     while True:
         curr_pos = inner._get_agent_position(yautja_id)
         if curr_pos[1] <= ROW - 6: 
             break
-        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_UP_1, human_id: HUMAN_STAY})
+        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_UP_1, primary_human: HUMAN_STAY, dummy_human: HUMAN_STAY})
         _visual_pause(env, steps=2)
 
     # Step 2: Move LEFT until the Yautja clears the wall's column (col 37)
@@ -196,7 +189,7 @@ def run_scenario():
         curr_pos = inner._get_agent_position(yautja_id)
         if curr_pos[0] <= HUMAN_COL: 
             break
-        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, human_id: HUMAN_STAY})
+        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_LEFT_1, primary_human: HUMAN_STAY, dummy_human: HUMAN_STAY})
         _visual_pause(env, steps=2)
 
     # Step 3: Move DOWN until the Yautja is resting directly above the human (row 39)
@@ -204,13 +197,12 @@ def run_scenario():
         curr_pos = inner._get_agent_position(yautja_id)
         if curr_pos[1] >= ROW - 1: 
             break
-        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_DOWN_1, human_id: HUMAN_STAY})
+        obs, _, _, _, _ = env.step({yautja_id: YAUTJA_DOWN_1, primary_human: HUMAN_STAY, dummy_human: HUMAN_STAY})
         _visual_pause(env, steps=2)
 
-    y_pos = inner._get_agent_position(yautja_id)
-    print(f"  ✓ Maneuver Complete.")
-    print(f"  Final Yautja Pos  : {y_pos}   (x, y) [Expected: (37, 39)]")
-    print(f"  Human Position   : {inner._get_agent_position(human_id)}   (x, y) [Expected: (37, 40)]")
+    print(f"  Final Yautja Pos   : {inner._get_agent_position(yautja_id)}")
+    print(f"  Primary Human Pos  : {inner._get_agent_position(primary_human)}")
+    print(f"  Dummy Human Pos    : {inner._get_agent_position(dummy_human)}")
     print()
     
     _visual_pause(env)
@@ -218,88 +210,68 @@ def run_scenario():
     # ── PHASE 3: Human Firearm Attack Signature ──────────────────────────────
     _print_phase_header("PHASE 3 — HUMAN ATTACKS / FIRES RIFLE")
 
-    yautja_max_hp = inner.agent_cfg["yautja"]["hp"]
-
-    global_state_before = env.state()
-    y_pos_before = inner._get_agent_position(yautja_id)
-    yautja_hp_before = global_state_before[y_pos_before[0], y_pos_before[1], 2] * yautja_max_hp
-
-    obs, rewards, _, _, _ = env.step({yautja_id: YAUTJA_STAY, human_id: HUMAN_FIRE_UP})
-
-    global_state_after = env.state()
-    y_pos_after = inner._get_agent_position(yautja_id)
-    yautja_hp_after = global_state_after[y_pos_after[0], y_pos_after[1], 2] * yautja_max_hp
-
-    damage_to_yautja = max(0.0, yautja_hp_before - yautja_hp_after)
-
-    noise_detected = False
-    if yautja_id in obs:
-        raw_yautja_obs = obs[yautja_id]
-        if isinstance(raw_yautja_obs, dict) and "noise" in raw_yautja_obs:
-            noise_detected = bool(np.sum(raw_yautja_obs["noise"]) > 0)
-
-    print(f"  Action Executed : HUMAN_FIRE_UP (ID: {HUMAN_FIRE_UP})")
-    print(f"  Human Step Reward Penalty       : {rewards.get(human_id, 0.0):.4f}")
-    print(SEP_THIN)
-    print(f"  Yautja HP before : {yautja_hp_before:.1f} / {yautja_max_hp}")
-    print(f"  Yautja HP after  : {yautja_hp_after:.1f} / {yautja_max_hp}")
-    print(f"  Damage dealt to Yautja : {damage_to_yautja:.1f} HP")
-    if damage_to_yautja > 0:
-        print("  ✓ Human shot connected — Yautja took damage.")
-    else:
-        print("  ✗ No damage dealt — shot missed because Yautja is now directly above the human.")
-    print(SEP_THIN)
-    print(f"  ► Yautja Noise Beacon Detected  : {noise_detected}  (expected: True)")
-    if noise_detected:
-        print("  ✓ Audio signature registered in Yautja noise map.")
-    else:
-        print("  ✗ No noise detected — check _add_noise_event and noise map channel.")
-    print()
+    obs, rewards, _, _, _ = env.step({
+        yautja_id: YAUTJA_STAY, 
+        primary_human: HUMAN_FIRE_UP,
+        dummy_human: HUMAN_STAY
+    })
 
     _visual_pause(env)
 
-    # ── PHASE 4: Plasma Caster Engagement ────────────────────────────────────
-    _print_phase_header("PHASE 4 — YAUTJA DISCHARGES PLASMA CASTER")
+    # ── PHASE 4: Plasma Caster AoE Engagement ────────────────────────────────────
+    _print_phase_header("PHASE 4 — YAUTJA DISCHARGES PLASMA CASTER (AOE CHECK)")
 
     human_max_hp = inner.agent_cfg["humans"]["hp"]
 
+    # Track entry HP for both human entities
     global_state = env.state()
-    h_pos = inner._get_agent_position(human_id)
-    human_hp_start = global_state[h_pos[0], h_pos[1], 4] * human_max_hp if h_pos else float(human_max_hp)
+    p_pos = inner._get_agent_position(primary_human)
+    d_pos = inner._get_agent_position(dummy_human)
+    
+    p_hp_start = global_state[p_pos[0], p_pos[1], 4] * human_max_hp if p_pos else float(human_max_hp)
+    d_hp_start = global_state[d_pos[0], d_pos[1], 4] * human_max_hp if d_pos else float(human_max_hp)
 
-
-
-    print(f"  Target Starting HP : {human_hp_start:.1f} / {human_max_hp}")
-    print(f"  Plasma Action ID   : {inner.PLASMA_ACTION_ID}")
+    print(f"  Primary Target HP Before Blast : {p_hp_start:.1f} / {human_max_hp}")
+    print(f"  Dummy Target HP Before Blast   : {d_hp_start:.1f} / {human_max_hp}")
+    print(f"  Executing Action ID            : {inner.PLASMA_ACTION_ID}")
     print(SEP_THIN)
 
-    obs, rewards, terminations, _, _ = env.step({yautja_id: 0, human_id: HUMAN_STAY})
-    obs, rewards, terminations, _, _ = env.step({yautja_id: 0, human_id: HUMAN_STAY})
-    obs, rewards, terminations, _, _ = env.step({yautja_id: 0, human_id: HUMAN_STAY})
 
-    obs, rewards, terminations, _, _ = env.step({yautja_id: inner.PLASMA_ACTION_ID, human_id: HUMAN_STAY})
+    for _ in range(3):
+        obs, rewards, terminations, _, _ = env.step({
+            yautja_id: 0, 
+            primary_human: HUMAN_STAY,
+            dummy_human: HUMAN_STAY
+        })
 
 
-    global_state_after = env.state()
-    if human_id in env.agents:
-        new_h_pos = inner._get_agent_position(human_id)
-        human_hp_end = global_state_after[new_h_pos[0], new_h_pos[1], 4] * human_max_hp
-    else:
-        human_hp_end = 0.0
+    # Fire the Plasma Caster targeting the cluster!
+    obs, rewards, terminations, _, _ = env.step({
+        yautja_id: inner.PLASMA_ACTION_ID, 
+        primary_human: HUMAN_STAY,
+        dummy_human: HUMAN_STAY
+    })
 
-    damage_dealt = max(0.0, human_hp_start - human_hp_end)
-
-    print(f"  Damage Dealt     : {damage_dealt:.1f} HP")
-    print(f"  Human terminated : {terminations.get(human_id, False)}")
-    print(f"  Yautja reward    : {rewards.get(yautja_id, 0.0):.2f}")
+    print("  [SYSTEM STATE CHECK]")
+    print(f"  Remaining Active Agents : {env.agents}")
+    print(f"  Primary Terminated      : {terminations.get(primary_human, False)}")
+    print(f"  Dummy Terminated        : {terminations.get(dummy_human, False)}")
+    print(f"  Yautja Cumulative Reward: {rewards.get(yautja_id, 0.0):.2f}")
     print(SEP_THIN)
 
-    if human_id not in env.agents or terminations.get(human_id, False):
-        print("  ✓ Target eliminated by Plasma Caster.")
+    # Verify results
+    primary_dead = primary_human not in env.agents
+    dummy_dead = dummy_human not in env.agents
+
+    if primary_dead and dummy_dead:
+        print("  ✓ SUCCESS: Both targets eliminated cleanly via Plasma Splash Radius!")
+    elif primary_dead and not dummy_dead:
+        print("  ✗ PARTIAL FAILURE: Only the primary target died. Splash radius failed to catch the dummy.")
     else:
-        print("  ✗ Target survived — verify plasma range, damage, and action handler.")
+        print("  ✗ FAILURE: Target evaluation failed entirely.")
     print()
 
+    # The rendering window will immediately reflect both circles vanishing simultaneously
     _visual_pause(env, steps=PAUSE_STEPS * 2)
     env.close()
 

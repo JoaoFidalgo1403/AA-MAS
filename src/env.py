@@ -547,25 +547,54 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		# ── 3. Resolve Custom Plasma Damage & Elimination Post-Step ──
 		for shooter_id, target_id in plasma_targets.items():
 			if target_id in self.agents:
-				# A. Explicitly set target HP to 0 so the test suite tracks full damage
-				handle, local_idx = self._get_agent_handle_and_local_index(target_id)
-				if handle is not None:
-					try:
-						self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([0], dtype=np.int32))
-					except Exception:
-						pass
+				# 🚀 Get the location where the main plasma bolt landed
+				impact_pos = self._get_agent_position(target_id)
+				
+				# Define the AoE range
+				splash_r = 2
+				
+				# Gather all victims in the blast area (including the primary target)
+				aoe_victims = []
+				
+				if impact_pos is not None:
+					for agent_id in list(self.agents):
+						if "human" not in agent_id:
+							continue
+						t_pos = self._get_agent_position(agent_id)
+						if t_pos is None:
+							continue
+						
+						# Calculate distance from blast center (Euclidean or Manhattan)
+						dist = math.sqrt((impact_pos[0] - t_pos[0]) ** 2 + (impact_pos[1] - t_pos[1]) ** 2)
+						if dist <= splash_r:
+							aoe_victims.append(agent_id)
+				else:
+					# Fallback if position failed: just kill the main target
+					aoe_victims = [target_id]
 
-				# B. Wipe the agent from the C++ grid entirely
-				self._remove_agent(target_id)
-				
-				# C. Update PettingZoo states
-				terminations[target_id] = True
-				self.agents.remove(target_id)
-				self.extraction_counters.pop(target_id, None)
-				
-				# D. Award the kill reward
-				kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
-				rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
+				# Process elimination for all victims in the blast radius
+				for victim_id in aoe_victims:
+					# A. Explicitly set victim HP to 0 for test suite tracking
+					handle, local_idx = self._get_agent_handle_and_local_index(victim_id)
+					if handle is not None:
+						try:
+							self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([0], dtype=np.int32))
+						except Exception:
+							pass
+
+					# B. Wipe the agent from the C++ grid entirely
+					self._remove_agent(victim_id)
+					
+					# C. Update PettingZoo states
+					if victim_id in terminations:
+						terminations[victim_id] = True
+					if victim_id in self.agents:
+						self.agents.remove(victim_id)
+					self.extraction_counters.pop(victim_id, None)
+					
+					# D. Award a kill reward to the Yautja for EACH human caught in the blast
+					kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
+					rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
 
 		# ── 4. Apply Cooldowns, Medicomp, & Extraction Updates ──
 		for agent_id in self.agents:
