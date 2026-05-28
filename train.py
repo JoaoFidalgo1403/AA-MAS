@@ -152,6 +152,12 @@ def train_dqn(args):
 		if (episode + 1) % args.log_interval == 0:
 			pbar.set_postfix({"mean_reward": f"{mean_reward:.3f}"})
 
+		# Periodic snapshotting by episode (DQN)
+		if args.snapshot_interval and args.snapshot_interval > 0 and (episode + 1) % args.snapshot_interval == 0 and args.save_dir:
+			os.makedirs(os.path.join(args.save_dir, "snapshots"), exist_ok=True)
+			human_agent.save_checkpoint(os.path.join(args.save_dir, "snapshots", f"human_dqn_ep{episode+1}.pt"))
+			yautja_agent.save_checkpoint(os.path.join(args.save_dir, "snapshots", f"yautja_dqn_ep{episode+1}.pt"))
+
 		pbar.update(1)
 
 	pbar.close()
@@ -165,7 +171,7 @@ def train_dqn(args):
 
 
 def train_maddpg(args):
-	_, MADDPG, _, _, MultiAgentReplayBuffer, create_population, default_progress_bar, make_multi_agent_vect_envs = _import_agilerl()
+	_, MADDPG, _, MultiAgentReplayBuffer, create_population, default_progress_bar, make_multi_agent_vect_envs = _import_agilerl()
 
 	def make_env():
 		return parallel_env(render_mode=None, seed=args.seed)
@@ -197,10 +203,10 @@ def train_maddpg(args):
 
 	agent: MADDPG = create_population(
 		init_hp["ALGO"],
-		observation_spaces,
-		action_spaces,
 		net_config,
 		init_hp,
+		observation_space=observation_spaces,
+		action_space=action_spaces,
 		population_size=init_hp["POPULATION_SIZE"],
 		num_envs=args.num_envs,
 		device=args.device,
@@ -265,6 +271,12 @@ def train_maddpg(args):
 		if args.max_steps <= total_steps:
 			break
 
+		# Periodic snapshotting by step count (MADDPG)
+		if args.snapshot_interval and args.snapshot_interval > 0 and args.save_dir:
+			if total_steps and total_steps % args.snapshot_interval == 0:
+				os.makedirs(os.path.join(args.save_dir, "snapshots"), exist_ok=True)
+				agent.save_checkpoint(os.path.join(args.save_dir, "snapshots", f"maddpg_steps{total_steps}.pt"))
+
 	if args.save_dir:
 		os.makedirs(args.save_dir, exist_ok=True)
 		agent.save_checkpoint(os.path.join(args.save_dir, "maddpg_agent.pt"))
@@ -275,7 +287,10 @@ def train_maddpg(args):
 
 def main():
 	parser = argparse.ArgumentParser(description="Train Yautja vs Human agents with AgileRL")
-	parser.add_argument("--algo", choices=["dqn", "maddpg"], default="dqn")
+	parser.add_argument("--algo", choices=["dqn", "maddpg"], default="dqn", help="(deprecated) single-algo shorthand")
+	parser.add_argument("--human-algo", choices=["dqn", "maddpg"], default=None, help="Algorithm for human agents")
+	parser.add_argument("--yautja-algo", choices=["dqn", "maddpg"], default=None, help="Algorithm for yautja agents")
+	parser.add_argument("--mode", choices=["co_train", "train_human_only", "train_yautja_only", "eval_only"], default="co_train", help="Training mode: co-train or freeze one side")
 	parser.add_argument("--episodes", type=int, default=50)
 	parser.add_argument("--max-steps", type=int, default=10_000)
 	parser.add_argument("--seed", type=int, default=None)
@@ -290,16 +305,28 @@ def main():
 	parser.add_argument("--eps-decay", type=float, default=25_000)
 	parser.add_argument("--log-interval", type=int, default=10)
 	parser.add_argument("--save-dir", type=str, default=None)
+	parser.add_argument("--snapshot-interval", type=int, default=0, help="Interval (steps for MADDPG / episodes for DQN) to save snapshot checkpoints. 0 disables snapshots.")
 	args = parser.parse_args()
 
-	if args.algo == "dqn":
+	# Resolve per-species algorithms (CLI precedence: explicit per-species args > --algo)
+	human_algo = args.human_algo or args.algo
+	yautja_algo = args.yautja_algo or args.algo
+
+	# Dispatch to existing training routines for supported homogeneous combos
+	if human_algo == "dqn" and yautja_algo == "dqn":
 		if args.save_dir is None:
 			args.save_dir = os.path.join(os.path.dirname(__file__), "models", "baseline_q")
 		train_dqn(args)
-	else:
+	elif human_algo == "maddpg" and yautja_algo == "maddpg":
 		if args.save_dir is None:
 			args.save_dir = os.path.join(os.path.dirname(__file__), "models", "maddpg")
 		train_maddpg(args)
+	else:
+		# Mixed-algo training (e.g., MADDPG vs DQN) not yet implemented in this harness.
+		raise NotImplementedError(
+			"Mixed human/yautja algorithm training is not implemented yet."
+			" Use homogeneous combos (both dqn or both maddpg) for now, or ask to implement mixed training."
+		)
 
 
 if __name__ == "__main__":

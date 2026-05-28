@@ -219,6 +219,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 	):
 		self.agent_cfg, self.env_cfg = _load_configs(config_dir)
 
+		# Provide Gymnasium-style metadata for wrappers expecting it
+		# AsyncPettingZooVecEnv looks for `env.metadata` or `env.unwrapped.metadata`.
+		self.metadata = {"render_modes": ["human", None]}
+
 		population = self.env_cfg["population"]
 		map_cfg = self.env_cfg["map"]
 
