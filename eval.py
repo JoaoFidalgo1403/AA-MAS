@@ -100,7 +100,13 @@ def _load_ippo(ckpt_path: str, obs_space, action_space, device: str):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def run_eval(args):
-    env = parallel_env(render_mode="human", seed=args.seed)
+    env = parallel_env(
+        render_mode="human",
+        seed=args.seed,
+        map_size=args.map_size,
+        n_humans=args.n_humans,
+        n_yautja=args.n_yautja,
+    )
     obs, _ = env.reset(seed=args.seed)
 
     agent_ids           = list(env.possible_agents)
@@ -192,6 +198,9 @@ def main():
     parser.add_argument("--fps",         type=int, default=12)
     parser.add_argument("--seed",        type=int, default=None)
     parser.add_argument("--device",      type=str, default="cpu")
+    parser.add_argument("--map-size",    type=int, default=50,   help="Must match the value used during training")
+    parser.add_argument("--n-humans",    type=int, default=10,    help="Must match the value used during training")
+    parser.add_argument("--n-yautja",    type=int, default=2,    help="Must match the value used during training")
     args = parser.parse_args()
     run_eval(args)
 

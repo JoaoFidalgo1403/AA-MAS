@@ -554,8 +554,41 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
 				actions[agent_id] = 6
 
-		# ── 2. Run the native environment step ──
+		# ── 2. Sync zombies before native step ──
+		# remove_agents / set_agent_hp don't exist in this MAgent2 build, so plasma
+		# victims stay alive in C++ even after being removed from self.agents.  That
+		# makes self.agents shorter than the C++ alive count, which causes set_action
+		# to pass a too-short array and triggers a buffer-overread segfault.
+		# Fix: detect those "zombies", add them back temporarily with idle actions so
+		# the action array is correctly sized, then strip them from the returned state.
+		cpp_alive = set()
+		for handle in self.handles:
+			for gid in self.env.get_agent_id(handle):
+				cpp_alive.add(self.possible_agents[gid])
+		zombies = cpp_alive - set(self.agents)
+		if zombies:
+			for z in zombies:
+				actions.setdefault(z, 0)          # idle action for zombie
+			self.agents = sorted(
+				self.agents + list(zombies),
+				key=lambda a: self.possible_agents.index(a),
+			)
+
+		# ── 3. Run the native environment step ──
 		observations, rewards, terminations, truncations, infos = super().step(actions)
+
+		# Strip zombies from returned state (callers must not see them)
+		if zombies:
+			for z in zombies:
+				observations.pop(z, None)
+				rewards.pop(z, None)
+				truncations.pop(z, None)
+				# If the zombie died naturally this step, leave it in terminations and
+				# keep it out of self.agents (base class already removed it).
+				# If it survived, remove it from self.agents ourselves.
+				if not (terminations.get(z, False) or truncations.get(z, False)):
+					if z in self.agents:
+						self.agents.remove(z)
 
 		self.elapsed_steps += 1
 

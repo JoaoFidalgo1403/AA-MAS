@@ -73,7 +73,10 @@ def _obs_to_tensor(value) -> torch.Tensor:
 def train_dqn(args):
 	DQN, _, ReplayBuffer, _, default_progress_bar, _ = _import_agilerl()
 
-	env = parallel_env(render_mode=None, seed=args.seed)
+	env = parallel_env(render_mode=None, seed=args.seed,
+	                   map_size=getattr(args, "map_size", None),
+	                   n_humans=getattr(args, "n_humans", None),
+	                   n_yautja=getattr(args, "n_yautja", None))
 	obs, _ = env.reset(seed=args.seed)
 
 	human_ids, yautja_ids = _group_agent_ids(env.agents)
@@ -195,7 +198,10 @@ def train_ippo(args):
 	from agilerl.utils.utils import default_progress_bar
 
 	# Single env — avoids async worker crashes from AgileRL vectorized env
-	env = parallel_env(render_mode=None, seed=args.seed)
+	env = parallel_env(render_mode=None, seed=args.seed,
+	                   map_size=getattr(args, "map_size", None),
+	                   n_humans=getattr(args, "n_humans", None),
+	                   n_yautja=getattr(args, "n_yautja", None))
 	obs, _ = env.reset(seed=args.seed)
 
 	all_agent_ids         = list(env.possible_agents)
@@ -215,7 +221,7 @@ def train_ippo(args):
 		gamma=0.99,
 		gae_lambda=0.95,
 		clip_coef=0.2,
-		ent_coef=0.01,
+		ent_coef=0.05,   # higher entropy → more exploration early on
 		vf_coef=0.5,
 		max_grad_norm=0.5,
 		target_kl=None,
@@ -233,7 +239,7 @@ def train_ippo(args):
 		gamma=0.99,
 		gae_lambda=0.95,
 		clip_coef=0.2,
-		ent_coef=0.01,
+		ent_coef=0.05,   # higher entropy → more exploration early on
 		vf_coef=0.5,
 		max_grad_norm=0.5,
 		target_kl=None,
@@ -295,9 +301,40 @@ def train_ippo(args):
 
 			next_obs, reward, termination, truncation, _ = env.step(actions)
 
+			inner     = env.unwrapped
+			map_size  = inner.map_size
+
 			for a_id in list(actions.keys()):
 				done = bool(termination.get(a_id, False) or truncation.get(a_id, False))
 				r    = float(reward.get(a_id, 0.0))
+
+				# ── Dense reward shaping ──────────────────────────────────
+				try:
+					if a_id.startswith("human"):
+						h_pos = inner._get_agent_position(a_id)
+						if h_pos is not None and inner.active_zone_index is not None and inner.extraction_zones:
+							zone     = inner.extraction_zones[inner.active_zone_index]
+							centroid = np.mean(zone, axis=0)
+							dist     = np.linalg.norm(np.array(h_pos) - centroid)
+							r       += max(0.0, (map_size - dist) / map_size) * 0.1
+
+					elif a_id.startswith("yautja"):
+						y_pos = inner._get_agent_position(a_id)
+						if y_pos is not None:
+							h_positions = [
+								inner._get_agent_position(h)
+								for h in env.agents if h.startswith("human")
+							]
+							h_positions = [p for p in h_positions if p is not None]
+							if h_positions:
+								min_dist = min(
+									np.linalg.norm(np.array(y_pos) - np.array(h))
+									for h in h_positions
+								)
+								r += max(0.0, (map_size - min_dist) / map_size) * 0.1
+				except Exception:
+					pass
+				# ─────────────────────────────────────────────────────────
 
 				reward_b[a_id].append(r)
 				done_b[a_id].append(done)
@@ -331,8 +368,8 @@ def train_ippo(args):
 				a_rew      = torch.tensor(np.array(reward_b[a_id],   dtype=np.float32).flatten(), device=args.device)
 				a_don      = torch.tensor(np.array(done_b[a_id],     dtype=np.float32).flatten(), device=args.device)
 				a_val      = torch.tensor(np.array(value_b[a_id],    dtype=np.float32).flatten(), device=args.device)
-				a_next_obs = torch.tensor(np.array(next_obs_b[a_id], dtype=np.float32), device=args.device)
-				a_next_don = torch.zeros_like(a_don)
+				a_next_obs = torch.tensor(np.array([next_obs_b[a_id][-1]], dtype=np.float32), device=args.device)
+				a_next_don = torch.tensor(0.0, device=args.device)
 
 				experiences = (a_obs, a_act, a_log, a_rew, a_don, a_val, a_next_obs, a_next_don)
 				agent.learn(experiences)
@@ -364,7 +401,7 @@ def main():
 	parser.add_argument("--human-algo", choices=["dqn", "ippo"], default=None)
 	parser.add_argument("--yautja-algo", choices=["dqn", "ippo"], default=None)
 	parser.add_argument("--episodes", type=int, default=50)
-	parser.add_argument("--max-steps", type=int, default=10_000)
+	parser.add_argument("--max-steps", type=int, default=500_000)  # minimum for meaningful convergence
 	parser.add_argument("--seed", type=int, default=None)
 	parser.add_argument("--device", type=str, default="cpu")
 	parser.add_argument("--num-envs", type=int, default=1)
@@ -372,6 +409,9 @@ def main():
 	parser.add_argument("--memory-size", type=int, default=20_000)
 	parser.add_argument("--log-interval", type=int, default=10)
 	parser.add_argument("--save-dir", type=str, default=None)
+	parser.add_argument("--map-size", type=int, default=50,   help="Map size — smaller = faster interactions")
+	parser.add_argument("--n-humans", type=int, default=10,    help="Number of human agents")
+	parser.add_argument("--n-yautja", type=int, default=2,    help="Number of yautja agents")
 	
 	parser.add_argument("--eps-start", type=float, default=1.0)
 	parser.add_argument("--eps-end", type=float, default=0.05)
