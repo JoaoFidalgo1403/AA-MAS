@@ -29,7 +29,7 @@ RENDER_COLORS = {
 	"extraction_on":  (255, 220,   0),
 }
 
-RENDER_CELL_SIZE = 16 
+RENDER_CELL_SIZE = 6	 
 RENDER_FPS       = 30
 
 
@@ -67,7 +67,7 @@ DEFAULT_AGENT_CONFIG = {
 }
 
 DEFAULT_ENV_CONFIG = {
-	"map": {"size": 80, "max_cycles": 1000},
+	"map": {"size": 35, "max_cycles": 1000},
 	"population": {"yautja": 1, "humans": 10},
 	"obstacles": {"foliage_density": 0.15, "rock_density": 0.05},
 	"extraction": {

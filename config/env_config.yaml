@@ -1,10 +1,10 @@
 map:
-  size: 160
+  size: 50
   max_cycles: 1000
 
 population:
   yautja: 1
-  humans: 10
+  humans: 5
 
 obstacles:
   foliage_density: 0.15

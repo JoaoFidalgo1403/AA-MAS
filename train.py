@@ -190,164 +190,163 @@ def train_dqn(args):
 
 
 def train_ippo(args):
-	"""Train independent teams using PPO to handle discrete mechanics stably."""
+	"""Train independent PPO agents — single env, no vectorization."""
 	from agilerl.algorithms.ppo import PPO
-	from agilerl.utils.utils import default_progress_bar, make_multi_agent_vect_envs
+	from agilerl.utils.utils import default_progress_bar
 
-	def make_env():
-		return parallel_env(render_mode=None, seed=args.seed)
+	# Single env — avoids async worker crashes from AgileRL vectorized env
+	env = parallel_env(render_mode=None, seed=args.seed)
+	obs, _ = env.reset(seed=args.seed)
 
-	env = make_multi_agent_vect_envs(env=make_env, num_envs=args.num_envs)
-	agent_ids = list(env.agents)
-	human_ids, yautja_ids = _group_agent_ids(agent_ids)
+	all_agent_ids         = list(env.possible_agents)
+	human_ids, yautja_ids = _group_agent_ids(all_agent_ids)
 
-	# Build flat dimension shapes for the models
-	human_flat_space = _flat_obs_space(env.single_observation_space(human_ids[0]))
-	yautja_flat_space = _flat_obs_space(env.single_observation_space(yautja_ids[0]))
+	human_flat_space  = _flat_obs_space(env.observation_spaces[human_ids[0]])
+	yautja_flat_space = _flat_obs_space(env.observation_spaces[yautja_ids[0]])
 
 	net_config = _build_net_config()
 
-	init_hp = {
-		"BATCH_SIZE": args.batch_size,
-		"LR": 1e-4,
-		"GAMMA": 0.99,
-		"GAE_LAMBDA": 0.95,
-		"CLIP_COEF": 0.2,
-		"ENT_COEF": 0.01,
-		"VF_COEF": 0.5,
-		"MAX_GRAD_NORM": 0.5,
-		"TARGET_KL": None,
-		"UPDATE_EPOCHS": 4,
-	}
-
-	# Explicitly setting share_encoders=False prevents the internal 
-	# 'EvolvableNetwork' weight-sync assertion from executing.
 	human_agent = PPO(
 		observation_space=human_flat_space,
-		action_space=env.single_action_space(human_ids[0]),
+		action_space=env.action_spaces[human_ids[0]],
 		net_config=net_config,
 		batch_size=args.batch_size,
-		lr=init_hp["LR"],
-		gamma=init_hp["GAMMA"],
-		gae_lambda=init_hp["GAE_LAMBDA"],
-		clip_coef=init_hp["CLIP_COEF"],
-		ent_coef=init_hp["ENT_COEF"],
-		vf_coef=init_hp["VF_COEF"],
-		max_grad_norm=init_hp["MAX_GRAD_NORM"],
-		target_kl=init_hp["TARGET_KL"],
-		update_epochs=init_hp["UPDATE_EPOCHS"],
-		share_encoders=False,  # CRITICAL: Disables the broken shared-encoder validation check
+		lr=1e-4,
+		gamma=0.99,
+		gae_lambda=0.95,
+		clip_coef=0.2,
+		ent_coef=0.01,
+		vf_coef=0.5,
+		max_grad_norm=0.5,
+		target_kl=None,
+		update_epochs=4,
+		share_encoders=False,
 		device=args.device,
 	)
 
 	yautja_agent = PPO(
 		observation_space=yautja_flat_space,
-		action_space=env.single_action_space(yautja_ids[0]),
+		action_space=env.action_spaces[yautja_ids[0]],
 		net_config=net_config,
 		batch_size=args.batch_size,
-		lr=init_hp["LR"],
-		gamma=init_hp["GAMMA"],
-		gae_lambda=init_hp["GAE_LAMBDA"],
-		clip_coef=init_hp["CLIP_COEF"],
-		ent_coef=init_hp["ENT_COEF"],
-		vf_coef=init_hp["VF_COEF"],
-		max_grad_norm=init_hp["MAX_GRAD_NORM"],
-		target_kl=init_hp["TARGET_KL"],
-		update_epochs=init_hp["UPDATE_EPOCHS"],
-		share_encoders=False,  # CRITICAL: Disables the broken shared-encoder validation check
+		lr=1e-4,
+		gamma=0.99,
+		gae_lambda=0.95,
+		clip_coef=0.2,
+		ent_coef=0.01,
+		vf_coef=0.5,
+		max_grad_norm=0.5,
+		target_kl=None,
+		update_epochs=4,
+		share_encoders=False,
 		device=args.device,
 	)
 
 	human_agent.set_training_mode(True)
 	yautja_agent.set_training_mode(True)
 
-	# 4. TRAJECTORY TRACKING LAYOUT
-	obs_b, action_b, reward_b, done_b, value_b, logprob_b = {}, {}, {}, {}, {}, {}
-	next_obs_b = {}
+	# Per-agent trajectory buffers
+	obs_b      = {a: [] for a in all_agent_ids}
+	action_b   = {a: [] for a in all_agent_ids}
+	reward_b   = {a: [] for a in all_agent_ids}
+	done_b     = {a: [] for a in all_agent_ids}
+	value_b    = {a: [] for a in all_agent_ids}
+	logprob_b  = {a: [] for a in all_agent_ids}
+	next_obs_b = {a: [] for a in all_agent_ids}
+
 	total_steps = 0
-	pbar = default_progress_bar(args.max_steps)
+	pbar        = default_progress_bar(args.max_steps)
 
 	while total_steps < args.max_steps:
-		obs, info = env.reset()
-		
-		for a_id in agent_ids:
-			obs_b[a_id], action_b[a_id], reward_b[a_id] = [], [], []
-			done_b[a_id], value_b[a_id], logprob_b[a_id] = [], [], []
-			next_obs_b[a_id] = []
+		obs, _ = env.reset()
+		active = set(env.agents)   # agents alive this episode
 
-		for step in range(args.max_steps):
+		while True:
 			actions = {}
-			
-			for a_id in agent_ids:
+
+			for a_id in list(obs.keys()):
+				if a_id not in active:
+					continue
+
+				raw_obs = obs[a_id]
+				flat_obs = _flatten_obs(raw_obs)
+
+				# Sanitize — dead agents can return nan obs from vectorized env
+				if not np.isfinite(flat_obs).all():
+					flat_obs = np.nan_to_num(flat_obs, nan=0.0, posinf=1.0, neginf=0.0)
+
 				agent = human_agent if a_id.startswith("human") else yautja_agent
-				flat_obs = _flatten_obs(obs[a_id])
-				
-				# AgileRL PPO get_action outputs: (action, log_prob, state_value)
 				action, log_prob, _, value = agent.get_action(flat_obs)
-				
-				raw_act = action[0] if isinstance(action, np.ndarray) else action
-				actions[a_id] = [int(raw_act)]
-				
+
+				raw_act      = int(action[0]) if isinstance(action, np.ndarray) else int(action)
+				actions[a_id] = raw_act   # plain int for single env
+
 				obs_b[a_id].append(flat_obs)
-				action_b[a_id].append(action)
-				value_b[a_id].append(value)
-
+				action_b[a_id].append(raw_act)
+				value_b[a_id].append(float(value) if not hasattr(value, "__len__") else float(value[0]))
 				if hasattr(log_prob, "cpu"):
-					logprob_b[a_id].append(log_prob.cpu().detach().numpy())
+					lp = log_prob.cpu().detach().numpy().flatten()[0]
 				else:
-					logprob_b[a_id].append(log_prob)
+					lp = np.asarray(log_prob, dtype=np.float32).flatten()[0]
+				logprob_b[a_id].append(float(lp))
 
-			next_obs, reward, termination, truncation, info = env.step(actions)
+			if not actions:
+				break   # all agents dead
 
-			for a_id in agent_ids:
-				done = termination[a_id] or truncation[a_id]
-				reward_b[a_id].append(reward[a_id])
+			next_obs, reward, termination, truncation, _ = env.step(actions)
+
+			for a_id in list(actions.keys()):
+				done = bool(termination.get(a_id, False) or truncation.get(a_id, False))
+				r    = float(reward.get(a_id, 0.0))
+
+				reward_b[a_id].append(r)
 				done_b[a_id].append(done)
 
-				next_obs_b[a_id].append(_flatten_obs(next_obs.get(a_id, obs[a_id])))
+				# next obs — fall back to current if agent just died
+				if a_id in next_obs:
+					n_obs = _flatten_obs(next_obs[a_id])
+					if not np.isfinite(n_obs).all():
+						n_obs = np.nan_to_num(n_obs, nan=0.0, posinf=1.0, neginf=0.0)
+				else:
+					n_obs = obs_b[a_id][-1]   # repeat last valid obs
+				next_obs_b[a_id].append(n_obs)
 
-			total_steps += args.num_envs
-			pbar.update(args.num_envs)
+				if done:
+					active.discard(a_id)
+
+			total_steps += 1
+			pbar.update(1)
 			obs = next_obs
 
-			if len(obs_b[agent_ids[0]]) >= args.batch_size:
-				# Loop through each independent agent separately
-				for a_id in agent_ids:
-					agent = human_agent if a_id.startswith("human") else yautja_agent
-					
-					# 1. Standardize arrays into flat, manageable sequence lengths
-					agent_obs = np.array(obs_b[a_id])
-					agent_act = np.array(action_b[a_id]).flatten()
-					agent_rew = np.array(reward_b[a_id]).flatten()
-					agent_don = np.array(done_b[a_id]).flatten()
-					agent_val = np.array(value_b[a_id]).flatten()
-					agent_log = np.array(logprob_b[a_id]).flatten()
-					agent_next_obs = np.array(next_obs_b[a_id])
-					agent_next_dones = np.zeros_like(agent_don)
+			# Learn when any agent has accumulated enough steps — pass full batch at once
+			for a_id in all_agent_ids:
+				if len(obs_b[a_id]) < args.batch_size:
+					continue
 
-					# 2. Iterate step-by-step through the timeline to satisfy AgileRL's internal loop
-					for t in range(len(agent_obs)):
-						step_experiences = (
-							torch.tensor(agent_obs[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-							torch.tensor(agent_act[t], dtype=torch.long, device=args.device).unsqueeze(0),
-							torch.tensor(agent_log[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-							torch.tensor(agent_rew[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-							torch.tensor(agent_don[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-							torch.tensor(agent_val[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-							torch.tensor(agent_next_obs[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-							torch.tensor(agent_next_dones[t], dtype=torch.float32, device=args.device).unsqueeze(0),
-						)
+				agent = human_agent if a_id.startswith("human") else yautja_agent
 
-						# Pass the individual transition slice to the optimizer
-						agent.learn(step_experiences)
+				a_obs      = torch.tensor(np.array(obs_b[a_id],      dtype=np.float32), device=args.device)
+				a_act      = torch.tensor(np.array(action_b[a_id],   dtype=np.int64).flatten(),  device=args.device)
+				a_log      = torch.tensor(np.array(logprob_b[a_id],  dtype=np.float32).flatten(), device=args.device)
+				a_rew      = torch.tensor(np.array(reward_b[a_id],   dtype=np.float32).flatten(), device=args.device)
+				a_don      = torch.tensor(np.array(done_b[a_id],     dtype=np.float32).flatten(), device=args.device)
+				a_val      = torch.tensor(np.array(value_b[a_id],    dtype=np.float32).flatten(), device=args.device)
+				a_next_obs = torch.tensor(np.array(next_obs_b[a_id], dtype=np.float32), device=args.device)
+				a_next_don = torch.zeros_like(a_don)
 
-				# Clear the trajectory tracking history dictionaries safely
-				for a_id in agent_ids:
-					obs_b[a_id], action_b[a_id], reward_b[a_id] = [], [], []
-					done_b[a_id], value_b[a_id], logprob_b[a_id] = [], [], []
-					next_obs_b[a_id] = []
-					
-			if total_steps >= args.max_steps:
+				experiences = (a_obs, a_act, a_log, a_rew, a_don, a_val, a_next_obs, a_next_don)
+				agent.learn(experiences)
+
+				# Clear buffer for this agent
+				obs_b[a_id].clear()
+				action_b[a_id].clear()
+				reward_b[a_id].clear()
+				done_b[a_id].clear()
+				value_b[a_id].clear()
+				logprob_b[a_id].clear()
+				next_obs_b[a_id].clear()
+
+			if total_steps >= args.max_steps or not active:
 				break
 
 	if args.save_dir:

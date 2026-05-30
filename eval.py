@@ -1,274 +1,199 @@
-"""Evaluate cross-play between saved agent checkpoints (MADDPG, DQN, and PPO supported).
-
-Usage examples:
-  python eval.py --human-algo ppo --human-ckpt models/ppo/human_ippo.pt \
-                 --yautja-algo dqn --yautja-ckpt models/baseline_q/yautja_dqn.pt \
-                 --episodes 100
 """
+Evaluation tool for DQN / IPPO agents trained with train.py.
+Mirrors train.py exactly: same obs flattening, same net config, same spaces.
+"""
+
 from __future__ import annotations
 
 import argparse
+import time
 import os
-from typing import Dict
+from typing import List, Tuple
 
 import numpy as np
 import torch
+from gymnasium import spaces
 
 from src.env import parallel_env
 
+# ── Patch AgileRL image normalization — obs is already float32, no scaling needed ──
+import agilerl.utils.algo_utils
+
+def _passthrough_normalization(observation, observation_space):
+    if isinstance(observation, np.ndarray):
+        return observation.astype(np.float32)
+    return observation.float()
+
+agilerl.utils.algo_utils.apply_image_normalization = _passthrough_normalization
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers — must match train.py exactly
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _flatten_obs(obs) -> np.ndarray:
-	"""Flatten a dict or array observation into a single 1-D float32 array."""
-	if isinstance(obs, dict):
-		return np.concatenate([np.asarray(v, dtype=np.float32).flatten() for v in obs.values()], axis=0)
-	return np.asarray(obs, dtype=np.float32).flatten()
+    """Flatten a dict or array observation into a single 1-D float32 array."""
+    if isinstance(obs, dict):
+        return np.concatenate([np.asarray(v, dtype=np.float32).flatten() for v in obs.values()], axis=0)
+    return np.asarray(obs, dtype=np.float32).flatten()
 
 
 def _flat_obs_space(obs_space):
-	"""Return a flat Box observation space matching the flattened obs shape."""
-	from gymnasium import spaces
-	if isinstance(obs_space, spaces.Dict):
-		flat_size = sum(int(np.prod(v.shape)) for v in obs_space.spaces.values())
-	else:
-		flat_size = int(np.prod(obs_space.shape))
-	return spaces.Box(low=-np.inf, high=np.inf, shape=(flat_size,), dtype=np.float32)
-
-
-def _import_agilerl():
-    try:
-        from agilerl.algorithms.dqn import DQN
-        from agilerl.algorithms.maddpg import MADDPG
-        from agilerl.utils.utils import create_population
-    except Exception as exc:  # pragma: no cover - import guard only
-        raise SystemExit(f"AgileRL import failed: {exc}") from exc
-
-    return DQN, MADDPG, create_population
-
-
-def load_controller(algo: str, ckpt: str, env, agent_ids, net_config, device):
-    DQN, MADDPG, create_population = _import_agilerl()
-
-    if algo == "dqn":
-        sample_agent = agent_ids[0]
-        obs_space = env.observation_space(sample_agent)
-        act_space = env.action_space(sample_agent)
-        agent = DQN(observation_space=obs_space, action_space=act_space, net_config=net_config, device=device)
-        if ckpt:
-            agent.load_checkpoint(ckpt)
-        agent.set_training_mode(False)
-        return ("dqn", agent)
-
-    elif algo == "maddpg":
-        observation_spaces = [env.observation_space(agent) for agent in agent_ids]
-        action_spaces = [env.action_space(agent) for agent in agent_ids]
-        init_hp = {
-            "POPULATION_SIZE": 1,
-            "ALGO": "MADDPG",
-            "AGENT_IDS": agent_ids,
-            "BATCH_SIZE": 1,
-        }
-        agent = create_population(
-            "MADDPG",
-            net_config,
-            init_hp,
-            observation_space=observation_spaces,
-            action_space=action_spaces,
-            population_size=1,
-            num_envs=1,
-            device=device,
-        )[0]
-        if ckpt:
-            agent.load_checkpoint(ckpt)
-        agent.set_training_mode(False)
-        return ("maddpg", agent)
-
-    elif algo == "ppo":
-        from agilerl.algorithms.ppo import PPO
-        sample_agent = agent_ids[0]
-        
-        # PPO requires the flattened vector space definition
-        obs_space = _flat_obs_space(env.observation_space(sample_agent))
-        act_space = env.action_space(sample_agent)
-        
-        # PPO requires the exact flat MLP config used during your successful training run
-        ppo_net_config = {
-            "encoder_config": {
-                "hidden_size": [256, 128]
-            }
-        }
-        agent = PPO(
-            observation_space=obs_space,
-            action_space=act_space,
-            net_config=ppo_net_config,
-            share_encoders=False,
-            device=device
-        )
-        if ckpt:
-            agent.load_checkpoint(ckpt)
-        agent.set_training_mode(False)
-        return ("ppo", agent)
-
+    """Return a flat Box observation space matching the flattened obs shape.
+    Bounds are 0/1 so AgileRL does not trigger its image normalization path."""
+    if isinstance(obs_space, spaces.Dict):
+        flat_size = sum(int(np.prod(v.shape)) for v in obs_space.spaces.values())
     else:
-        raise NotImplementedError(f"Unsupported algo for eval: {algo}")
+        flat_size = int(np.prod(obs_space.shape))
+    return spaces.Box(low=0.0, high=1.0, shape=(flat_size,), dtype=np.float32)
 
 
-def load_pool(algo: str, ckpt_or_dir: str, env, agent_ids, net_config, device):
-    controllers = []
-    if ckpt_or_dir is None:
-        return controllers
-
-    if os.path.isdir(ckpt_or_dir):
-        files = sorted([os.path.join(ckpt_or_dir, f) for f in os.listdir(ckpt_or_dir) if f.endswith('.pt') or f.endswith('.pth')])
-        for f in files:
-            controllers.append(load_controller(algo, f, env, agent_ids, net_config, device))
-    else:
-        controllers.append(load_controller(algo, ckpt_or_dir, env, agent_ids, net_config, device))
-
-    return controllers
+def _build_net_config():
+    """Must match train.py exactly so checkpoint weights load correctly."""
+    return {
+        "encoder_config": {
+            "hidden_size": [256, 128]
+        }
+    }
 
 
-def evaluate_pair(human_pool, yautja_pool, episodes, seed, device, ensemble_mode: str = "sample"):
-    env = parallel_env(render_mode=None, seed=seed)
-    agent_ids = list(env.agents)
-    human_ids = [a for a in agent_ids if a.startswith("human")]
-    yautja_ids = [a for a in agent_ids if a.startswith("yautja")]
+def _group_agent_ids(agent_ids: List[str]) -> Tuple[List[str], List[str]]:
+    humans  = [a for a in agent_ids if a.startswith("human")]
+    yautja  = [a for a in agent_ids if a.startswith("yautja")]
+    return humans, yautja
 
-    if not human_pool or not yautja_pool:
-        raise RuntimeError("Both human and yautja pools must be non-empty lists of controllers.")
 
-    stats = {"human_wins": 0, "yautja_wins": 0, "human_rewards": [], "yautja_rewards": []}
+# ─────────────────────────────────────────────────────────────────────────────
+# Loaders
+# ─────────────────────────────────────────────────────────────────────────────
 
-    pairs = None
-    if ensemble_mode == "round_robin":
-        from itertools import product
-        pairs = list(product(range(len(human_pool)), range(len(yautja_pool))))
+def _load_dqn(ckpt_path: str, obs_space, action_space, device: str):
+    from agilerl.algorithms.dqn import DQN
+    agent = DQN(
+        observation_space=obs_space,
+        action_space=action_space,
+        net_config=_build_net_config(),
+        device=device,
+    )
+    agent.load_checkpoint(ckpt_path)
+    agent.set_training_mode(False)
+    return agent
 
-    for ep in range(episodes):
+
+def _load_ippo(ckpt_path: str, obs_space, action_space, device: str):
+    from agilerl.algorithms.ppo import PPO
+    agent = PPO(
+        observation_space=obs_space,
+        action_space=action_space,
+        net_config=_build_net_config(),
+        share_encoders=False,
+        device=device,
+    )
+    agent.load_checkpoint(ckpt_path)
+    agent.set_training_mode(False)
+    return agent
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Eval loop
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_eval(args):
+    env = parallel_env(render_mode="human", seed=args.seed)
+    obs, _ = env.reset(seed=args.seed)
+
+    agent_ids           = list(env.possible_agents)
+    human_ids, yautja_ids = _group_agent_ids(agent_ids)
+
+    # Build flat obs spaces — same as train.py
+    human_flat_space  = _flat_obs_space(env.observation_spaces[human_ids[0]])
+    yautja_flat_space = _flat_obs_space(env.observation_spaces[yautja_ids[0]])
+
+    # Load agents using the correct algo
+    loader = _load_dqn if args.algo == "dqn" else _load_ippo
+
+    print(f"  Loading human  checkpoint : {args.human_ckpt}")
+    human_agent = loader(args.human_ckpt,  human_flat_space,  env.action_spaces[human_ids[0]],  args.device)
+
+    print(f"  Loading yautja checkpoint : {args.yautja_ckpt}")
+    yautja_agent = loader(args.yautja_ckpt, yautja_flat_space, env.action_spaces[yautja_ids[0]], args.device)
+
+    frame_delay = 1.0 / args.fps
+    all_human_rewards  = []
+    all_yautja_rewards = []
+
+    sep = "═" * 62
+    print(f"\n{sep}")
+    print(f"  EVAL — {args.algo.upper()} | {args.episodes} episodes")
+    print(sep)
+
+    for ep in range(args.episodes):
         obs, _ = env.reset()
-        ep_rewards = {aid: 0.0 for aid in obs.keys()}
-
-        done = False
+        ep_rewards = {aid: 0.0 for aid in agent_ids}
         steps = 0
-        while not done and steps < env.max_cycles:
-            actions: Dict[str, int] = {}
 
-            if ensemble_mode == "round_robin":
-                pair_idx = pairs[ep % len(pairs)]
-                h_idx, y_idx = pair_idx
-            else:
-                import random
-                h_idx = random.randrange(len(human_pool))
-                y_idx = random.randrange(len(yautja_pool))
+        while steps < env.max_cycles:
+            env.render()
+            time.sleep(frame_delay)
 
-            human_ctrl = human_pool[h_idx]
-            yautja_ctrl = yautja_pool[y_idx]
+            actions = {}
+            for aid in list(obs.keys()):
+                agent     = human_agent if aid.startswith("human") else yautja_agent
+                flat_obs  = _flatten_obs(obs[aid])
 
-            # Handle MADDPG feature maps if active
-            maddpg_actions = None
-            maddpg_controller = None
-            if human_ctrl[0] == "maddpg":
-                maddpg_controller = human_ctrl[1]
-            if yautja_ctrl[0] == "maddpg":
-                if maddpg_controller is None:
-                    maddpg_controller = yautja_ctrl[1]
+                if args.algo == "dqn":
+                    act = agent.get_action(flat_obs, epsilon=0.0)
+                else:
+                    act, _, _, _ = agent.get_action(flat_obs)
 
-            if maddpg_controller is not None:
-                processed, raw = maddpg_controller.get_action(obs)
-                maddpg_actions = processed
+                actions[aid] = int(np.asarray(act).reshape(-1)[0])
 
-            if maddpg_actions is not None:
-                for aid, a in maddpg_actions.items():
-                    actions[aid] = int(np.asarray(a).reshape(-1)[0]) if hasattr(a, "shape") else int(a)
+            next_obs, rewards, terminations, truncations, _ = env.step(actions)
 
-            # ─── HUMAN SELECTION ─────────────────────────────────────────────────
-            if human_ctrl[0] == "dqn":
-                agent = human_ctrl[1]
-                for aid in human_ids:
-                    if aid not in actions:
-                        a = agent.get_action(obs[aid], 0.0)
-                        actions[aid] = int(np.asarray(a).reshape(-1)[0])
-
-            elif human_ctrl[0] == "ppo":
-                agent = human_ctrl[1]
-                for aid in human_ids:
-                    if aid not in actions:
-                        # PPO requires individual flattened vector parsing
-                        flat_obs = _flatten_obs(obs[aid])
-                        a, _, _, _ = agent.get_action(flat_obs)
-                        actions[aid] = int(a[0]) if isinstance(a, np.ndarray) else int(a)
-
-            # ─── YAUTJA SELECTION ───────────────────────────────────────────────
-            if yautja_ctrl[0] == "dqn":
-                agent = yautja_ctrl[1]
-                for aid in yautja_ids:
-                    if aid not in actions:
-                        a = agent.get_action(obs[aid], 0.0)
-                        actions[aid] = int(np.asarray(a).reshape(-1)[0])
-
-            elif yautja_ctrl[0] == "ppo":
-                agent = yautja_ctrl[1]
-                for aid in yautja_ids:
-                    if aid not in actions:
-                        # PPO requires individual flattened vector parsing
-                        flat_obs = _flatten_obs(obs[aid])
-                        a, _, _, _ = agent.get_action(flat_obs)
-                        actions[aid] = int(a[0]) if isinstance(a, np.ndarray) else int(a)
-
-            next_obs, rewards, terminations, truncations, info = env.step(actions)
-
-            for aid in ep_rewards.keys():
+            for aid in actions:
                 ep_rewards[aid] += float(rewards.get(aid, 0.0))
 
-            obs = next_obs
+            obs   = next_obs
             steps += 1
 
             if all(terminations.get(aid, False) or truncations.get(aid, False) for aid in agent_ids):
-                done = True
+                break
 
-        human_sum = sum(ep_rewards[aid] for aid in human_ids)
-        yautja_sum = sum(ep_rewards[aid] for aid in yautja_ids)
-        stats["human_rewards"].append(human_sum)
-        stats["yautja_rewards"].append(yautja_sum)
-        if human_sum > yautja_sum:
-            stats["human_wins"] += 1
-        elif yautja_sum > human_sum:
-            stats["yautja_wins"] += 1
+        human_sum  = sum(ep_rewards[a] for a in human_ids)
+        yautja_sum = sum(ep_rewards[a] for a in yautja_ids)
+        all_human_rewards.append(human_sum)
+        all_yautja_rewards.append(yautja_sum)
+
+        print(f"  ep {ep+1:02d} | steps {steps:04d} | "
+              f"human: {human_sum:8.2f} | yautja: {yautja_sum:8.2f}")
 
     env.close()
 
-    print(f"Evaluated {episodes} episodes. Human wins: {stats['human_wins']}, Yautja wins: {stats['yautja_wins']}")
-    print(f"Human reward mean/std: {np.mean(stats['human_rewards']):.3f} ± {np.std(stats['human_rewards']):.3f}")
-    print(f"Yautja reward mean/std: {np.mean(stats['yautja_rewards']):.3f} ± {np.std(stats['yautja_rewards']):.3f}")
+    print(f"\n{sep}")
+    print("  RESULTS")
+    print(sep)
+    print(f"  Episodes          : {args.episodes}")
+    print(f"  Human  mean ± std : {np.mean(all_human_rewards):.2f} ± {np.std(all_human_rewards):.2f}")
+    print(f"  Yautja mean ± std : {np.mean(all_yautja_rewards):.2f} ± {np.std(all_yautja_rewards):.2f}")
+    print(sep)
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate cross-play between saved agents")
-    parser.add_argument("--human-algo", choices=["dqn", "maddpg", "ppo"], required=True)
-    parser.add_argument("--human-ckpt", type=str, default=None, help="Path to checkpoint or directory of checkpoints for human pool")
-    parser.add_argument("--yautja-algo", choices=["dqn", "maddpg", "ppo"], required=True)
-    parser.add_argument("--yautja-ckpt", type=str, default=None, help="Path to checkpoint or directory of checkpoints for yautja pool")
-    parser.add_argument("--ensemble-mode", choices=["sample", "round_robin"], default="sample")
-    parser.add_argument("--episodes", type=int, default=100)
-    parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--device", type=str, default="cpu")
+    parser = argparse.ArgumentParser(description="Evaluate trained DQN / IPPO agents")
+    parser.add_argument("--algo",        choices=["dqn", "ippo"], default="ippo", help="Algorithm used during training")
+    parser.add_argument("--human-ckpt",  type=str, required=True,  help="Path to human checkpoint .pt")
+    parser.add_argument("--yautja-ckpt", type=str, required=True,  help="Path to yautja checkpoint .pt")
+    parser.add_argument("--episodes",    type=int, default=10)
+    parser.add_argument("--fps",         type=int, default=12)
+    parser.add_argument("--seed",        type=int, default=None)
+    parser.add_argument("--device",      type=str, default="cpu")
     args = parser.parse_args()
-
-    env = parallel_env(render_mode=None, seed=args.seed)
-    agent_ids = list(env.agents)
-    human_ids = [a for a in agent_ids if a.startswith("human")]
-    yautja_ids = [a for a in agent_ids if a.startswith("yautja")]
-
-    # Baseline network configuration for DQN/MADDPG (Image/Grid parsing)
-    baseline_net_config = {
-        "latent_dim": 128,
-        "encoder_config": {"channel_size": [16, 32], "kernel_size": [2, 2], "stride_size": [1, 1]},
-        "head_config": {"hidden_size": [128]},
-    }
-
-    human_pool = load_pool(args.human_algo, args.human_ckpt, env, human_ids, baseline_net_config, args.device)
-    yautja_pool = load_pool(args.yautja_algo, args.yautja_ckpt, env, yautja_ids, baseline_net_config, args.device)
-
-    evaluate_pair(human_pool, yautja_pool, args.episodes, args.seed, args.device, ensemble_mode=args.ensemble_mode)
+    run_eval(args)
 
 
 if __name__ == "__main__":
