@@ -7,13 +7,13 @@ population:
   humans: 5
 
 obstacles:
-  foliage_density: 0.10
-  rock_density: 0.05
+  foliage_density: 0
+  rock_density: 0
 
 extraction:
   zone_size: 3
   zone_count: 1
-  stay_steps: 4
+  stay_steps: 1
   inactive_steps: 0
   active_steps: 250
   global_reward: 10.0

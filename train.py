@@ -316,7 +316,7 @@ def train_ippo(args):
 							zone     = inner.extraction_zones[inner.active_zone_index]
 							centroid = np.mean(zone, axis=0)
 							dist     = np.linalg.norm(np.array(h_pos) - centroid)
-							r       += max(0.0, (map_size - dist) / map_size) * 0.1
+							r       += max(0.0, (map_size - dist) / map_size) * 0.5
 
 					elif a_id.startswith("yautja"):
 						y_pos = inner._get_agent_position(a_id)
@@ -331,7 +331,7 @@ def train_ippo(args):
 									np.linalg.norm(np.array(y_pos) - np.array(h))
 									for h in h_positions
 								)
-								r += max(0.0, (map_size - min_dist) / map_size) * 0.1
+								r += max(0.0, (map_size - min_dist) / map_size) * 0.5
 				except Exception:
 					pass
 				# ─────────────────────────────────────────────────────────
@@ -409,9 +409,9 @@ def main():
 	parser.add_argument("--memory-size", type=int, default=20_000)
 	parser.add_argument("--log-interval", type=int, default=10)
 	parser.add_argument("--save-dir", type=str, default=None)
-	parser.add_argument("--map-size", type=int, default=50,   help="Map size — smaller = faster interactions")
+	parser.add_argument("--map-size", type=int, default=30,   help="Map size — smaller = faster interactions")
 	parser.add_argument("--n-humans", type=int, default=10,    help="Number of human agents")
-	parser.add_argument("--n-yautja", type=int, default=2,    help="Number of yautja agents")
+	parser.add_argument("--n-yautja", type=int, default=1,    help="Number of yautja agents")
 	
 	parser.add_argument("--eps-start", type=float, default=1.0)
 	parser.add_argument("--eps-end", type=float, default=0.05)

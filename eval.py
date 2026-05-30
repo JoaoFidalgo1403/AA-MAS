@@ -163,7 +163,7 @@ def run_eval(args):
             obs   = next_obs
             steps += 1
 
-            if all(terminations.get(aid, False) or truncations.get(aid, False) for aid in agent_ids):
+            if not obs:  # all agents terminated or truncated
                 break
 
         human_sum  = sum(ep_rewards[a] for a in human_ids)
@@ -198,9 +198,9 @@ def main():
     parser.add_argument("--fps",         type=int, default=12)
     parser.add_argument("--seed",        type=int, default=None)
     parser.add_argument("--device",      type=str, default="cpu")
-    parser.add_argument("--map-size",    type=int, default=50,   help="Must match the value used during training")
+    parser.add_argument("--map-size",    type=int, default=30,   help="Must match the value used during training")
     parser.add_argument("--n-humans",    type=int, default=10,    help="Must match the value used during training")
-    parser.add_argument("--n-yautja",    type=int, default=2,    help="Must match the value used during training")
+    parser.add_argument("--n-yautja",    type=int, default=1,    help="Must match the value used during training")
     args = parser.parse_args()
     run_eval(args)
 

@@ -29,7 +29,7 @@ RENDER_COLORS = {
 	"extraction_on":  (255, 220,   0),
 }
 
-RENDER_CELL_SIZE = 6	 
+RENDER_CELL_SIZE = 10
 RENDER_FPS       = 30
 
 
@@ -248,6 +248,27 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		self.rng = np.random.default_rng(seed)
 
+		# ── Guard against silent MAgent2 segfaults ──────────────────────────
+		for role, cfg in [("humans", self.agent_cfg["humans"]),
+		                  ("yautja", self.agent_cfg["yautja"])]:
+			vr = int(cfg["view_range"])
+			win = 2 * vr + 1
+			if win > self.map_size:
+				raise ValueError(
+					f"{role} view_range={vr} → observation window {win}×{win} exceeds "
+					f"map_size={self.map_size}. Reduce view_range to ≤{(self.map_size - 1) // 2} "
+					f"or increase map_size to ≥{win}."
+				)
+		cell = self.map_size // 3
+		max_human_slots = (cell - 1) ** 2  # spawn area: (1..cell-1)²
+		if self.n_humans > max_human_slots:
+			raise ValueError(
+				f"n_humans={self.n_humans} exceeds available spawn slots={max_human_slots} "
+				f"in the top-left cell (map_size={self.map_size}). "
+				f"Reduce n_humans or increase map_size."
+			)
+		# ────────────────────────────────────────────────────────────────────
+
 		config = get_config(self.map_size, seed, self.agent_cfg)
 		env = magent2.GridWorld(config)
 
@@ -289,6 +310,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.extraction_zones: List[List[Tuple[int, int]]] = []
 		self.active_zone_index: Optional[int] = None
 		self.zone_cycle_index = 0
+		# Agents killed by plasma that are still alive in C++ (remove_agents API absent).
+		# Tracked persistently so the render and step logic can exclude them.
+		self._zombie_agents: set = set()
 
 		self.noise_events: List[Dict[str, Any]] = []
 		self.cloaked_agents: set[str] = set()
@@ -393,6 +417,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			observations = reset_result
 			infos = {agent: {} for agent in self.agents}
 
+		# The base class sets team_sizes BEFORE calling generate_map(), so it reads
+		# zero agents and stores [0, 0].  Re-sync now that generate_map() has run.
+		# Without this, the first set_action() call after every reset passes an empty
+		# array to MAgent2's C++ layer, causing a buffer overread that silently
+		# corrupts memory and produces a segfault hundreds of steps later.
+		self.team_sizes = [self.env.get_num(handle) for handle in self.handles]
+
 		self.cloaked_agents.clear()
 		self.cloak_timers.clear()
 		self.cloak_cooldowns.clear()
@@ -405,6 +436,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.active_zone_index = None
 		self.zone_cycle_index = 0
 		self.elapsed_steps = 0
+		self._zombie_agents.clear()
 
 		observations = self._apply_vision_rules(observations)
 		observations = self._apply_cloak_mask(observations)
@@ -471,6 +503,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		circle_radius = max(2, RENDER_CELL_SIZE // 2 - 1)
 		for agent_id in self.agents:
+			if agent_id in self._zombie_agents:
+				continue
 			pos = self._get_agent_position(agent_id)
 			if pos is None:
 				continue
@@ -554,41 +588,42 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
 				actions[agent_id] = 6
 
-		# ── 2. Sync zombies before native step ──
+		# ── 2. Zombie management ──
 		# remove_agents / set_agent_hp don't exist in this MAgent2 build, so plasma
-		# victims stay alive in C++ even after being removed from self.agents.  That
-		# makes self.agents shorter than the C++ alive count, which causes set_action
-		# to pass a too-short array and triggers a buffer-overread segfault.
-		# Fix: detect those "zombies", add them back temporarily with idle actions so
-		# the action array is correctly sized, then strip them from the returned state.
-		cpp_alive = set()
-		for handle in self.handles:
-			for gid in self.env.get_agent_id(handle):
-				cpp_alive.add(self.possible_agents[gid])
-		zombies = cpp_alive - set(self.agents)
-		if zombies:
-			for z in zombies:
-				actions.setdefault(z, 0)          # idle action for zombie
+		# victims remain alive in C++ after being removed from self.agents.  Before
+		# calling super().step() we must re-insert them with idle actions so that
+		# set_action receives an array of the right length (prevents segfault).
+		# We use self._zombie_agents (populated by the plasma code below) to avoid
+		# re-deriving the set from C++ state on every step.
+		cpp_alive = {self.possible_agents[gid]
+		             for handle in self.handles
+		             for gid in self.env.get_agent_id(handle)}
+		# Drop zombies that already died naturally (no longer in C++)
+		self._zombie_agents &= cpp_alive
+		active_zombies = self._zombie_agents.copy()
+		if active_zombies:
+			for z in active_zombies:
+				actions.setdefault(z, 0)    # idle – action 0 = move(0,0), no attack
 			self.agents = sorted(
-				self.agents + list(zombies),
+				self.agents + [z for z in active_zombies if z not in self.agents],
 				key=lambda a: self.possible_agents.index(a),
 			)
 
 		# ── 3. Run the native environment step ──
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
-		# Strip zombies from returned state (callers must not see them)
-		if zombies:
-			for z in zombies:
+		# Strip zombies from every returned dict – callers must not see them
+		if active_zombies:
+			for z in active_zombies:
 				observations.pop(z, None)
 				rewards.pop(z, None)
 				truncations.pop(z, None)
-				# If the zombie died naturally this step, leave it in terminations and
-				# keep it out of self.agents (base class already removed it).
-				# If it survived, remove it from self.agents ourselves.
-				if not (terminations.get(z, False) or truncations.get(z, False)):
-					if z in self.agents:
-						self.agents.remove(z)
+				if terminations.get(z, False):
+					# Died naturally this step; base class removed it from self.agents
+					self._zombie_agents.discard(z)
+				elif z in self.agents:
+					# Survived; remove again (base class kept it because not terminated)
+					self.agents.remove(z)
 
 		self.elapsed_steps += 1
 
@@ -622,25 +657,21 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 				# Process elimination for all victims in the blast radius
 				for victim_id in aoe_victims:
-					# A. Explicitly set victim HP to 0 for test suite tracking
-					handle, local_idx = self._get_agent_handle_and_local_index(victim_id)
-					if handle is not None:
-						try:
-							self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([0], dtype=np.int32))
-						except Exception:
-							pass
-
-					# B. Wipe the agent from the C++ grid entirely
-					self._remove_agent(victim_id)
-					
-					# C. Update PettingZoo states
+					# Mark terminated in the returned dicts so callers treat it as dead
 					if victim_id in terminations:
 						terminations[victim_id] = True
+
+					# Remove from active Python state
 					if victim_id in self.agents:
 						self.agents.remove(victim_id)
 					self.extraction_counters.pop(victim_id, None)
-					
-					# D. Award a kill reward to the Yautja for EACH human caught in the blast
+
+					# The MAgent2 API has no remove_agents / set_agent_hp in this build,
+					# so the victim stays alive in C++.  Track it as a zombie so the
+					# zombie-management block above handles it correctly next step.
+					self._zombie_agents.add(victim_id)
+
+					# Award kill reward to the shooter for each victim
 					kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
 					rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
 
@@ -681,10 +712,20 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			for agent_id in extracted:
 				terminations[agent_id] = True
 			self.agents = [agent for agent in self.agents if agent not in extracted]
+			# Extracted agents are gone from Python state but still alive in C++.
+			# Track them as zombies so set_action receives the correct array length.
+			self._zombie_agents.update(extracted)
 
 		observations = self._apply_vision_rules(observations)
 		observations = self._apply_cloak_mask(observations)
 		observations = self._augment_observations(observations)
+
+		# End the episode as soon as every human is dead (in Python state).
+		# Zombie humans in C++ don't count — they're already excluded from self.agents.
+		if self.agents and not any("human" in a for a in self.agents):
+			for a in list(self.agents):
+				truncations[a] = True
+			self.agents.clear()
 
 		return observations, rewards, terminations, truncations, infos
 
