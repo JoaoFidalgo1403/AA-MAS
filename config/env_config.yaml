@@ -7,7 +7,7 @@ population:
   humans: 5
 
 obstacles:
-  foliage_density: 0.15
+  foliage_density: 0.10
   rock_density: 0.05
 
 extraction:
