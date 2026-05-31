@@ -27,6 +27,10 @@ RENDER_COLORS = {
 	"yautja_cloaked": ( 80,  80, 200),
 	"extraction_off": ( 60,  60,  60),
 	"extraction_on":  (255, 220,   0),
+	"flash_shot":     (255, 230,  40),
+	"flash_hit":      (255,  60,  60),
+	"plasma_aoe":     (255, 230,  40),
+	"plasma_center":  (255, 140,   0),
 }
 
 RENDER_CELL_SIZE = 10
@@ -324,6 +328,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.extracted_agents: set[str] = set()
 		self.last_extracted = []
 		self.elapsed_steps = 0
+		self._agent_flash_effects: Dict[str, Dict[str, Any]] = {}
+		self._cell_flash_effects: List[Dict[str, Any]] = []
 
 		names = ["yautja", "human"]
 		super().__init__(
@@ -437,6 +443,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.zone_cycle_index = 0
 		self.elapsed_steps = 0
 		self._zombie_agents.clear()
+		self._agent_flash_effects.clear()
+		self._cell_flash_effects.clear()
 
 		observations = self._apply_vision_rules(observations)
 		observations = self._apply_cloak_mask(observations)
@@ -466,6 +474,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				return
 
 		surface = self._render_surface
+		if surface is None:
+			return
 		surface.fill(RENDER_COLORS["background"])
 
 		banner_height = 30
@@ -501,6 +511,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 								(x * RENDER_CELL_SIZE, y * RENDER_CELL_SIZE + offset,
 								RENDER_CELL_SIZE, RENDER_CELL_SIZE))
 
+		for effect in self._cell_flash_effects:
+			x, y = effect["pos"]
+			pygame.draw.rect(
+				surface,
+				effect["color"],
+				(x * RENDER_CELL_SIZE, y * RENDER_CELL_SIZE + offset, RENDER_CELL_SIZE, RENDER_CELL_SIZE),
+			)
+
 		circle_radius = max(2, RENDER_CELL_SIZE // 2 - 1)
 		for agent_id in self.agents:
 			if agent_id in self._zombie_agents:
@@ -509,7 +527,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			if pos is None:
 				continue
 			x, y = pos  # MAgent2 get_pos returns (x, y) = (col, row)
-			if "yautja" in agent_id:
+			flash = self._agent_flash_effects.get(agent_id)
+			if flash is not None:
+				color = flash["color"]
+			elif "yautja" in agent_id:
 				color = (RENDER_COLORS["yautja_cloaked"]
 						if agent_id in self.cloaked_agents
 						else RENDER_COLORS["yautja"])
@@ -521,7 +542,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			pygame.draw.circle(surface, color, (cx, cy), circle_radius)
 
 		pygame.display.flip()
-		self._render_clock.tick(RENDER_FPS)
+		if self._render_clock is not None:
+			self._render_clock.tick(RENDER_FPS)
 
 
 	def close(self):
@@ -535,6 +557,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 	def step(self, actions: Dict[str, int]):
 		actions = actions.copy()
 		raw_actions = actions.copy()
+		self._tick_visual_effects()
+
+		pre_human_hp = {agent_id: self._get_agent_hp(agent_id) for agent_id in self.agents if "human" in agent_id}
+		pre_human_pos = {agent_id: self._get_agent_position(agent_id) for agent_id in self.agents if "human" in agent_id}
 
 		self._update_extraction_activation()
 		self._tick_noise_events()
@@ -544,6 +570,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				pos = self._get_agent_position(agent_id)
 				if pos is not None:
 					self._add_noise_event(pos)
+				self._add_agent_flash(agent_id, RENDER_COLORS["flash_shot"], ttl=2)
 
 		# ── 1. Intercept Plasma Shooters & LOCK TARGETS PRE-STEP ──
 		plasma_targets = {}  # Maps: shooter_id -> target_id
@@ -632,6 +659,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			if target_id in self.agents:
 				# 🚀 Get the location where the main plasma bolt landed
 				impact_pos = self._get_agent_position(target_id)
+				if impact_pos is not None:
+					self._add_plasma_flash(impact_pos, splash_radius=2, ttl=3)
 				
 				# Define the AoE range
 				splash_r = 2
@@ -674,6 +703,17 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					# Award kill reward to the shooter for each victim
 					kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
 					rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
+
+		for human_id, prev_hp in pre_human_hp.items():
+			if prev_hp is None:
+				continue
+			current_hp = self._get_agent_hp(human_id)
+			if current_hp is not None and current_hp < prev_hp:
+				self._add_agent_flash(human_id, RENDER_COLORS["flash_hit"], ttl=2)
+			elif terminations.get(human_id, False):
+				last_pos = pre_human_pos.get(human_id)
+				if last_pos is not None:
+					self._add_cell_flash(last_pos, RENDER_COLORS["flash_hit"], ttl=2)
 
 		# ── 4. Apply Cooldowns, Medicomp, & Extraction Updates ──
 		for agent_id in self.agents:
@@ -1037,6 +1077,57 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			self.env.remove_agents(handle, np.array([global_id], dtype=np.int32))
 		except Exception:
 			return
+
+	def _tick_visual_effects(self):
+		if self._agent_flash_effects:
+			to_remove = []
+			for agent_id, effect in self._agent_flash_effects.items():
+				effect["ttl"] -= 1
+				if effect["ttl"] <= 0:
+					to_remove.append(agent_id)
+			for agent_id in to_remove:
+				self._agent_flash_effects.pop(agent_id, None)
+
+		if self._cell_flash_effects:
+			kept = []
+			for effect in self._cell_flash_effects:
+				effect["ttl"] -= 1
+				if effect["ttl"] > 0:
+					kept.append(effect)
+			self._cell_flash_effects = kept
+
+	def _add_agent_flash(self, agent_id: str, color: Tuple[int, int, int], ttl: int = 2):
+		existing = self._agent_flash_effects.get(agent_id)
+		if existing is None or ttl >= int(existing.get("ttl", 0)):
+			self._agent_flash_effects[agent_id] = {"color": color, "ttl": int(ttl)}
+
+	def _add_cell_flash(self, pos: Tuple[int, int], color: Tuple[int, int, int], ttl: int = 2):
+		x, y = pos
+		if 0 <= x < self.map_size and 0 <= y < self.map_size:
+			self._cell_flash_effects.append({"pos": (x, y), "color": color, "ttl": int(ttl)})
+
+	def _add_plasma_flash(self, center: Tuple[int, int], splash_radius: int = 2, ttl: int = 3):
+		cx, cy = center
+		r2 = splash_radius * splash_radius
+		for dx in range(-splash_radius, splash_radius + 1):
+			for dy in range(-splash_radius, splash_radius + 1):
+				if dx * dx + dy * dy > r2:
+					continue
+				cell = (cx + dx, cy + dy)
+				if cell == center:
+					self._add_cell_flash(cell, RENDER_COLORS["plasma_center"], ttl=ttl)
+				else:
+					self._add_cell_flash(cell, RENDER_COLORS["plasma_aoe"], ttl=ttl)
+
+	def _get_agent_hp(self, agent_id: str) -> Optional[int]:
+		handle, local_idx = self._get_agent_handle_and_local_index(agent_id)
+		if handle is None or local_idx is None:
+			return None
+		try:
+			hp = self.env.get_agent_hp(handle)
+			return int(hp[local_idx])
+		except Exception:
+			return None
 
 	def print_action_mappings(self):
 		"""Prints the true MAgent2 backend action mappings for all groups."""
