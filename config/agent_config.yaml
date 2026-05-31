@@ -9,17 +9,17 @@ humans:
   dead_penalty: -20.0
   attack_penalty: -0.02
   attack_reward: 3.0
-  extraction_reward: 50.0
+  extraction_reward: 100.0
 
 yautja:
-  hp: 500
+  hp: 300
   speed: 2
-  damage: 100
+  damage: 80
   view_range: 7
   attack_range: 1
   step_recover: 0.0
   step_reward: -0.005
-  dead_penalty: -1.0
+  dead_penalty: -50.0
   attack_penalty: 0.0
   attack_reward: 0.0
   kill_reward: 20.0
@@ -29,8 +29,8 @@ yautja:
     reveal_distance: 2
   plasma:
     range: 7
-    damage: 200
-    cooldown: 15
+    damage: 40
+    cooldown: 100
     breaks_cloak: true
   medicomp:
     stay_steps: 5

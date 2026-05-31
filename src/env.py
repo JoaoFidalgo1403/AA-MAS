@@ -725,6 +725,11 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		if self.agents and not any("human" in a for a in self.agents):
 			for a in list(self.agents):
 				truncations[a] = True
+				# Track remaining agents (e.g. yautja) as zombies so that if the
+				# caller makes one extra env.step() before detecting episode end,
+				# the action array stays correctly sized and the step returns obs={}
+				# which properly signals episode termination.
+				self._zombie_agents.add(a)
 			self.agents.clear()
 
 		return observations, rewards, terminations, truncations, infos

@@ -400,7 +400,7 @@ def main():
 	parser.add_argument("--algo", choices=["dqn", "ippo"], default="ippo")
 	parser.add_argument("--human-algo", choices=["dqn", "ippo"], default=None)
 	parser.add_argument("--yautja-algo", choices=["dqn", "ippo"], default=None)
-	parser.add_argument("--episodes", type=int, default=50)
+	parser.add_argument("--episodes", type=int, default=75)
 	parser.add_argument("--max-steps", type=int, default=500_000)  # minimum for meaningful convergence
 	parser.add_argument("--seed", type=int, default=None)
 	parser.add_argument("--device", type=str, default="cpu")
@@ -409,7 +409,7 @@ def main():
 	parser.add_argument("--memory-size", type=int, default=20_000)
 	parser.add_argument("--log-interval", type=int, default=10)
 	parser.add_argument("--save-dir", type=str, default=None)
-	parser.add_argument("--map-size", type=int, default=30,   help="Map size — smaller = faster interactions")
+	parser.add_argument("--map-size", type=int, default=50,   help="Map size — smaller = faster interactions")
 	parser.add_argument("--n-humans", type=int, default=10,    help="Number of human agents")
 	parser.add_argument("--n-yautja", type=int, default=1,    help="Number of yautja agents")
 	

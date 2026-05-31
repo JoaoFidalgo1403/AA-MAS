@@ -198,7 +198,7 @@ def main():
     parser.add_argument("--fps",         type=int, default=12)
     parser.add_argument("--seed",        type=int, default=None)
     parser.add_argument("--device",      type=str, default="cpu")
-    parser.add_argument("--map-size",    type=int, default=30,   help="Must match the value used during training")
+    parser.add_argument("--map-size",    type=int, default=50,   help="Must match the value used during training")
     parser.add_argument("--n-humans",    type=int, default=10,    help="Must match the value used during training")
     parser.add_argument("--n-yautja",    type=int, default=1,    help="Must match the value used during training")
     args = parser.parse_args()
