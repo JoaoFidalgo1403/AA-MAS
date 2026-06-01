@@ -4,7 +4,7 @@ map:
 
 population:
   yautja: 1
-  humans: 5
+  humans: 10
 
 obstacles:
   foliage_density: 0.05
@@ -16,12 +16,12 @@ extraction:
   stay_steps: 1
   inactive_steps: 0
   active_steps: 250
-  global_reward: 10.0
+  global_reward: 0.0          # team bonus off → keeps human↔yautja scores zero-sum & comparable
   flare_radius: 20
 
 noise:
   radius: 20
-  decay_steps: 1
+  decay_steps: 12          # noise lingers ~12 steps as a fading trail (was 1 = single-frame blip)
 
 channels:
   noise_map: true

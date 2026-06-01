@@ -43,6 +43,13 @@ def _group_agent_ids(agent_ids: List[str]) -> Tuple[List[str], List[str]]:
 	return humans, yautja
 
 
+def _save_ippo(human_agent, yautja_agent, out_dir: str):
+	"""Save both IPPO policies into out_dir (created if needed)."""
+	os.makedirs(out_dir, exist_ok=True)
+	human_agent.save_checkpoint(os.path.join(out_dir, "human_ippo.pt"))
+	yautja_agent.save_checkpoint(os.path.join(out_dir, "yautja_ippo.pt"))
+
+
 def _epsilon_by_step(step: int, eps_start: float, eps_end: float, eps_decay: float) -> float:
 	return float(eps_end + (eps_start - eps_end) * np.exp(-step / max(1.0, eps_decay)))
 
@@ -248,6 +255,19 @@ def train_ippo(args):
 		device=args.device,
 	)
 
+	# Resume from a previous checkpoint dir — loads weights/optimizer so a finished
+	# run can be extended. Note: the step counter restarts at 0, so --max-steps is
+	# the number of ADDITIONAL steps to train, and milestones are relative to this run.
+	resume_dir = getattr(args, "resume", None)
+	if resume_dir:
+		h_ckpt = os.path.join(resume_dir, "human_ippo.pt")
+		y_ckpt = os.path.join(resume_dir, "yautja_ippo.pt")
+		if not (os.path.isfile(h_ckpt) and os.path.isfile(y_ckpt)):
+			raise SystemExit(f"--resume: expected human_ippo.pt and yautja_ippo.pt in {resume_dir}")
+		human_agent.load_checkpoint(h_ckpt)
+		yautja_agent.load_checkpoint(y_ckpt)
+		print(f"▶ resumed weights from {resume_dir}")
+
 	human_agent.set_training_mode(True)
 	yautja_agent.set_training_mode(True)
 
@@ -263,9 +283,25 @@ def train_ippo(args):
 	total_steps = 0
 	pbar        = default_progress_bar(args.max_steps)
 
+	# Potential-based shaping coefficient. Per-step progress reward is
+	# SHAPE_COEF · (speed / map_size); at 25 on a 50-map that's ~0.5 per cell of
+	# progress toward the goal — a strong dense gradient that bootstraps the sparse
+	# terminal rewards (without which both sides just idle near spawn). It telescopes
+	# (farm-proof) and is NOT applied in eval, so it doesn't pollute eval scores.
+	SHAPE_COEF = float(getattr(args, "shape_coef", 25.0))
+
+	# Training-only behaviour shaping (never applied in eval — keeps eval scores
+	# on the clean zero-sum env rewards while still teaching these behaviours).
+	KILL_BONUS    = float(getattr(args, "kill_bonus", 15.0))     # yautja: per human killed → commit to the kill
+	WHIFF_PENALTY = float(getattr(args, "whiff_penalty", -0.2))  # human: attacking with no yautja in range
+
+	# Sorted list of step counts at which to snapshot policies (consumed as we pass them)
+	checkpoint_steps = sorted(getattr(args, "checkpoint_steps", None) or [])
+
 	while total_steps < args.max_steps:
 		obs, _ = env.reset()
 		active = set(env.agents)   # agents alive this episode
+		prev_potential: Dict[str, float] = {}   # per-agent shaping potential, reset each episode
 
 		while True:
 			actions = {}
@@ -308,15 +344,20 @@ def train_ippo(args):
 				done = bool(termination.get(a_id, False) or truncation.get(a_id, False))
 				r    = float(reward.get(a_id, 0.0))
 
-				# ── Dense reward shaping ──────────────────────────────────
+				# ── Dense reward shaping (potential-based) ────────────────
+				# phi ∈ [0, 1] is a proximity potential (1 = at the goal). The
+				# reward is SHAPE_COEF · (phi_now − phi_prev), so it pays for
+				# *progress* and telescopes to a small bounded total per episode
+				# instead of accumulating like the old absolute-proximity term.
 				try:
+					phi = None
 					if a_id.startswith("human"):
 						h_pos = inner._get_agent_position(a_id)
 						if h_pos is not None and inner.active_zone_index is not None and inner.extraction_zones:
 							zone     = inner.extraction_zones[inner.active_zone_index]
 							centroid = np.mean(zone, axis=0)
 							dist     = np.linalg.norm(np.array(h_pos) - centroid)
-							r       += max(0.0, (map_size - dist) / map_size) * 0.5
+							phi      = max(0.0, (map_size - dist) / map_size)   # 1 = at extraction zone
 
 					elif a_id.startswith("yautja"):
 						y_pos = inner._get_agent_position(a_id)
@@ -331,7 +372,48 @@ def train_ippo(args):
 									np.linalg.norm(np.array(y_pos) - np.array(h))
 									for h in h_positions
 								)
-								r += max(0.0, (map_size - min_dist) / map_size) * 0.5
+								phi = max(0.0, (map_size - min_dist) / map_size)   # 1 = on top of nearest human
+
+					if phi is not None:
+						r += SHAPE_COEF * (phi - prev_potential.get(a_id, phi))
+						prev_potential[a_id] = phi
+				except Exception:
+					pass
+				# ─────────────────────────────────────────────────────────
+
+				# ── Training-only behaviour shaping (NOT applied in eval, so it
+				#    teaches commitment/discipline without polluting eval scores) ──
+				try:
+					if a_id.startswith("yautja"):
+						# Kill bonus: humans that terminated this step but did NOT
+						# extract were killed by the yautja. Rewarding this strongly
+						# teaches it to commit to the kill instead of loitering near
+						# the cluster (proximity shaping alone gives ~0 once close).
+						killed = [
+							h for h in actions
+							if h.startswith("human")
+							and termination.get(h, False)
+							and h not in getattr(inner, "last_extracted", [])
+						]
+						r += KILL_BONUS * len(killed)
+
+					elif a_id.startswith("human"):
+						# Whiff penalty: attacking while no yautja is within attack
+						# range wastes the turn (and keeps the human stationary).
+						if actions[a_id] in inner.HUMAN_ATTACK_ACTION_IDS:
+							h_pos = inner._get_agent_position(a_id)
+							atk_r = int(inner.agent_cfg["humans"]["attack_range"])
+							y_near = False
+							if h_pos is not None:
+								for y in actions:
+									if not y.startswith("yautja"):
+										continue
+									y_pos = inner._get_agent_position(y)
+									if y_pos is not None and (h_pos[0]-y_pos[0])**2 + (h_pos[1]-y_pos[1])**2 <= atk_r*atk_r:
+										y_near = True
+										break
+							if not y_near:
+								r += WHIFF_PENALTY   # negative
 				except Exception:
 					pass
 				# ─────────────────────────────────────────────────────────
@@ -354,6 +436,14 @@ def train_ippo(args):
 			total_steps += 1
 			pbar.update(1)
 			obs = next_obs
+
+			# Snapshot policies when crossing a requested step milestone
+			while checkpoint_steps and total_steps >= checkpoint_steps[0]:
+				milestone = checkpoint_steps.pop(0)
+				if args.save_dir:
+					_save_ippo(human_agent, yautja_agent,
+					           os.path.join(args.save_dir, f"step_{milestone}"))
+					pbar.write(f"✓ checkpoint saved at {milestone} steps")
 
 			# Learn when any agent has accumulated enough steps — pass full batch at once
 			for a_id in all_agent_ids:
@@ -387,9 +477,7 @@ def train_ippo(args):
 				break
 
 	if args.save_dir:
-		os.makedirs(args.save_dir, exist_ok=True)
-		human_agent.save_checkpoint(os.path.join(args.save_dir, "human_ippo.pt"))
-		yautja_agent.save_checkpoint(os.path.join(args.save_dir, "yautja_ippo.pt"))
+		_save_ippo(human_agent, yautja_agent, args.save_dir)
 
 	pbar.close()
 	env.close()
@@ -409,6 +497,16 @@ def main():
 	parser.add_argument("--memory-size", type=int, default=20_000)
 	parser.add_argument("--log-interval", type=int, default=10)
 	parser.add_argument("--save-dir", type=str, default=None)
+	parser.add_argument("--checkpoint-steps", type=lambda s: [int(x) for x in s.split(",") if x.strip()],
+	                    default=[], help="Comma-separated step counts to snapshot policies, e.g. 500000,700000,850000,1000000")
+	parser.add_argument("--shape-coef", type=float, default=25.0,
+	                    help="Potential-based shaping strength (higher = stronger pull to objective; ~25 gives 0.5/cell on a 50-map)")
+	parser.add_argument("--kill-bonus", type=float, default=15.0,
+	                    help="Training-only yautja reward per human killed (teaches commitment; not in eval)")
+	parser.add_argument("--whiff-penalty", type=float, default=-0.2,
+	                    help="Training-only human penalty for attacking with no yautja in range (not in eval)")
+	parser.add_argument("--resume", type=str, default=None,
+	                    help="Checkpoint dir (with human_ippo.pt + yautja_ippo.pt) to resume weights from; --max-steps is then ADDITIONAL steps")
 	parser.add_argument("--map-size", type=int, default=50,   help="Map size — smaller = faster interactions")
 	parser.add_argument("--n-humans", type=int, default=10,    help="Number of human agents")
 	parser.add_argument("--n-yautja", type=int, default=1,    help="Number of yautja agents")

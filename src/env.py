@@ -29,6 +29,7 @@ RENDER_COLORS = {
 	"extraction_on":  (255, 220,   0),
 	"flash_shot":     (255, 230,  40),
 	"flash_hit":      (255,  60,  60),
+	"flash_melee":    (255, 140,   0),
 	"plasma_aoe":     (255, 230,  40),
 	"plasma_center":  (255, 140,   0),
 }
@@ -318,6 +319,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		# Tracked persistently so the render and step logic can exclude them.
 		self._zombie_agents: set = set()
 
+		# Per-step position cache: positions are queried dozens of times per step
+		# (vision, cloak, noise, extraction, reward shaping). Caching one bulk query
+		# per handle turns those into dict lookups. Refreshed at reset, at the start
+		# of step (pre-move), and right after the native step (post-move).
+		self._pos_cache: Optional[Dict[str, Tuple[int, int]]] = None
+
 		self.noise_events: List[Dict[str, Any]] = []
 		self.cloaked_agents: set[str] = set()
 		self.cloak_timers: Dict[str, int] = {}
@@ -355,10 +362,28 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			for agent in self.agents:
 				if "yautja" in agent:
 					self.action_spaces[agent] = spaces.Discrete(self.BASE_YAUTJA_ACTION_N + 2)
+
+			# Melee attack action IDs (moves first, then attacks — MAgent2 convention)
+			yautja_speed     = int(self.agent_cfg["yautja"]["speed"])
+			yautja_atk_range = int(self.agent_cfg["yautja"]["attack_range"])
+			n_move_actions = sum(
+				1
+				for dx in range(-yautja_speed, yautja_speed + 1)
+				for dy in range(-yautja_speed, yautja_speed + 1)
+				if dx * dx + dy * dy <= yautja_speed * yautja_speed
+			)
+			n_attack_actions = sum(
+				1
+				for dx in range(-yautja_atk_range, yautja_atk_range + 1)
+				for dy in range(-yautja_atk_range, yautja_atk_range + 1)
+				if dx * dx + dy * dy <= yautja_atk_range * yautja_atk_range
+			) - 1  # Exclude the "attack self" action at (0, 0)
+			self.YAUTJA_MELEE_ACTION_IDS = set(range(n_move_actions, n_move_actions + n_attack_actions))
 		else:
 			self.BASE_YAUTJA_ACTION_N = 0
 			self.PLASMA_ACTION_ID = 0
 			self.CLOAK_ACTION_ID = 0
+			self.YAUTJA_MELEE_ACTION_IDS = set()
 
 		if human_agent is not None:
 			self.HUMAN_BASE_ACTION_N = self.action_spaces[human_agent].n
@@ -430,6 +455,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		# corrupts memory and produces a segfault hundreds of steps later.
 		self.team_sizes = [self.env.get_num(handle) for handle in self.handles]
 
+		self._refresh_pos_cache()
+
 		self.cloaked_agents.clear()
 		self.cloak_timers.clear()
 		self.cloak_cooldowns.clear()
@@ -445,6 +472,11 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self._zombie_agents.clear()
 		self._agent_flash_effects.clear()
 		self._cell_flash_effects.clear()
+
+		# Activate a zone now so the first observation of the episode carries the
+		# real extraction_target. Otherwise active_zone_index stays None until the
+		# first step() and the humans' first obs has a blanked [0,0] signal.
+		self._update_extraction_activation()
 
 		observations = self._apply_vision_rules(observations)
 		observations = self._apply_cloak_mask(observations)
@@ -484,8 +516,11 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		if pygame.font.get_init():
 			font = pygame.font.SysFont("Arial", 18, bold=True)
 			
-			y_count = len([a for a in self.agents if "yautja" in a])
-			h_count = len([a for a in self.agents if "human" in a])
+			# Exclude zombies (extracted / plasma-killed agents still alive in C++).
+			# The base class re-renders mid-step while zombies are temporarily back
+			# in self.agents, so counting them would flicker the banner back to 10.
+			y_count = len([a for a in self.agents if "yautja" in a and a not in self._zombie_agents])
+			h_count = len([a for a in self.agents if "human" in a and a not in self._zombie_agents])
 			
 			status_text = f"Y: {y_count}  vs  H: {h_count} | Step: {self.elapsed_steps}"
 			text_surf = font.render(status_text, True, (255, 255, 255))
@@ -559,6 +594,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		raw_actions = actions.copy()
 		self._tick_visual_effects()
 
+		self._refresh_pos_cache()   # pre-move positions
+
 		pre_human_hp = {agent_id: self._get_agent_hp(agent_id) for agent_id in self.agents if "human" in agent_id}
 		pre_human_pos = {agent_id: self._get_agent_position(agent_id) for agent_id in self.agents if "human" in agent_id}
 
@@ -570,7 +607,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				pos = self._get_agent_position(agent_id)
 				if pos is not None:
 					self._add_noise_event(pos)
-				self._add_agent_flash(agent_id, RENDER_COLORS["flash_shot"], ttl=2)
+				# ttl=1 so the flash only shows on the (stationary) attack step and is
+				# cleared before the human's next move — otherwise the lingering flash
+				# rides along to the new cell and looks like a "moving yellow dot".
+				self._add_agent_flash(agent_id, RENDER_COLORS["flash_shot"], ttl=1)
+			elif "yautja" in agent_id and action in self.YAUTJA_MELEE_ACTION_IDS:
+				# Orange blink on a melee attack (mirrors the humans' yellow flash).
+				self._add_agent_flash(agent_id, RENDER_COLORS["flash_melee"], ttl=1)
 
 		# ── 1. Intercept Plasma Shooters & LOCK TARGETS PRE-STEP ──
 		plasma_targets = {}  # Maps: shooter_id -> target_id
@@ -638,6 +681,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		# ── 3. Run the native environment step ──
 		observations, rewards, terminations, truncations, infos = super().step(actions)
+
+		self._refresh_pos_cache()   # positions changed during the native step
 
 		# Strip zombies from every returned dict – callers must not see them
 		if active_zombies:
@@ -748,6 +793,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				human_agents=[a for a in self.agents if "human" in a],
 				extraction_reward=self.agent_cfg["humans"]["extraction_reward"],
 				global_reward=self.extraction_global_reward,
+				yautja_agents=[a for a in self.agents if "yautja" in a],
+				# Symmetric zero-sum: yautja loses what the human gains on extraction.
+				yautja_penalty=self.agent_cfg["humans"]["extraction_reward"],
 			)
 			for agent_id in extracted:
 				terminations[agent_id] = True
@@ -839,21 +887,25 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 
 	def _generate_extraction_zones(self):
-		"""Place zone_count zones inside the bottom-right 3×3 grid cell."""
+		"""Place zone_count zones at a RANDOM location anywhere on the map (except
+		the top-left human spawn cell). Full-map randomisation forces the humans to
+		actually read the per-episode extraction_target signal instead of memorising
+		a fixed corner — previously zones were confined to the bottom-right cell, so
+		"run to the bottom-right" was a near-optimal policy that ignored the signal."""
 		zones = []
-		cell = self.map_size // 3
-		# Bottom-right cell: y in [2*cell, map_size), x in [2*cell, map_size)
-		r_min = 2 * cell
-		c_min = 2 * cell
+		cell = self.map_size // 3                 # top-left human-spawn cell to avoid
 		margin = max(1, self.zone_size)
-		r_max = self.map_size - margin
-		c_max = self.map_size - margin
+		lo = margin
+		hi = self.map_size - margin
 
 		attempts = 0
-		while len(zones) < self.zone_count and attempts < self.zone_count * 20:
+		while len(zones) < self.zone_count and attempts < self.zone_count * 40:
 			attempts += 1
-			r = int(self.rng.integers(r_min, r_max))  # row  (y-axis)
-			c = int(self.rng.integers(c_min, c_max))  # col  (x-axis)
+			r = int(self.rng.integers(lo, hi))    # row  (y-axis)
+			c = int(self.rng.integers(lo, hi))    # col  (x-axis)
+			# Skip the human spawn corner so the task still requires travel.
+			if c < cell and r < cell:
+				continue
 			zone = [
 				(c + dc, r + dr)  # (x, y) = (col, row) — matches MAgent2 convention
 				for dr in range(self.zone_size)
@@ -903,21 +955,26 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return extracted
 
 	def _apply_vision_rules(self, observations: Dict[str, np.ndarray]):
+		# No obstacles → line of sight can never be blocked; skip entirely.
+		if not self.rock_pos and not self.foliage_pos:
+			return observations
+
 		for agent_id, obs in observations.items():
 			pos = self._get_agent_position(agent_id)
 			if pos is None:
 				continue
 
 			is_thermal = "yautja" in agent_id
-			view_size = obs.shape[0]
-			center = view_size // 2
+			center = obs.shape[0] // 2
 
-			for row in range(view_size):
-				for col in range(view_size):
-					gx = pos[0] + (col - center)  # world x (col) of this obs cell
-					gy = pos[1] + (row - center)  # world y (row) of this obs cell
-					if self._is_vision_blocked(pos, (gx, gy), is_thermal=is_thermal):
-						obs[row, col, :] = 0
+			# Only cells that actually contain something can be affected — zeroing an
+			# already-empty cell is a no-op. Occupied cells are a small fraction of
+			# the view (~7-11%), so this cuts LOS traces by ~10x with identical result.
+			for row, col in np.argwhere(np.any(obs != 0, axis=2)):
+				gx = pos[0] + (int(col) - center)  # world x (col) of this obs cell
+				gy = pos[1] + (int(row) - center)  # world y (row) of this obs cell
+				if self._is_vision_blocked(pos, (gx, gy), is_thermal=is_thermal):
+					obs[row, col, :] = 0
 		return observations
 
 	def _apply_cloak_mask(self, observations: Dict[str, np.ndarray]):
@@ -981,7 +1038,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			dc = n_pos[1] - y_pos[1]
 			if dr * dr + dc * dc <= radius_sq:
 				if 0 <= n_pos[0] < self.map_size and 0 <= n_pos[1] < self.map_size:
-					noise_map[n_pos[0], n_pos[1]] = 1.0
+					# Fade with remaining ttl → fresher noise is brighter, giving the
+					# yautja a temporal gradient (a trail) to follow rather than a
+					# single binary blip that disappears after one step.
+					intensity = max(noise_map[n_pos[0], n_pos[1]],
+					                event["ttl"] / max(1, self.NOISE_DECAY))
+					noise_map[n_pos[0], n_pos[1]] = float(intensity)
 
 		return noise_map
 
@@ -1058,14 +1120,35 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				return handle, int(matches[0])
 		return None, None
 
+	def _refresh_pos_cache(self):
+		"""Bulk-load every C++-alive agent's position with one query per handle, so
+		the many _get_agent_position calls per step become plain dict lookups instead
+		of repeated C-bridge round-trips + np.where scans."""
+		cache: Dict[str, Tuple[int, int]] = {}
+		pa = self.possible_agents
+		for handle in self.handles:
+			ids = self.env.get_agent_id(handle)
+			positions = self.env.get_pos(handle)
+			for gid, pos in zip(ids, positions):
+				cache[pa[gid]] = (int(pos[0]), int(pos[1]))
+		self._pos_cache = cache
+
 	def _get_agent_position(self, agent_id: str) -> Optional[Tuple[int, int]]:
-		global_id = self._agent_global_id(agent_id)
+		cache = self._pos_cache
+		if cache is not None:
+			return cache.get(agent_id)
+		# Fallback: direct query when the cache hasn't been built yet.
+		try:
+			global_id = self.possible_agents.index(agent_id)
+		except ValueError:
+			return None
 		for handle in self.handles:
 			ids = self.env.get_agent_id(handle)
 			positions = self.env.get_pos(handle)
 			matches = np.where(ids == global_id)[0]
 			if len(matches) > 0:
-				return tuple(positions[matches[0]])
+				pos = positions[matches[0]]
+				return (int(pos[0]), int(pos[1]))
 		return None
 
 	def _remove_agent(self, agent_id: str):
