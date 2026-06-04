@@ -421,6 +421,28 @@ class _parallel_env(magent_parallel_env, EzPickle):
 						"noise": noise_space,
 					})
 
+		# ── Yautja prey-tracking observation: normalised direction to nearest human ──
+		# Mirrors the humans' extraction_target. Without a goal-pointer the yautja is
+		# effectively blind to its prey (vision range only covers a fraction of the
+		# map, and trained humans are silent), so it cannot learn to pursue.
+		if yautja_agent is not None:
+			self.YAUTJA_TRACKING_RANGE = float(self.agent_cfg["yautja"].get("tracking_range", self.map_size))
+			prey_target_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
+			for agent in self.agents:
+				if "yautja" in agent:
+					current = self.observation_spaces[agent]
+					if isinstance(current, spaces.Dict):
+						spaces_d = dict(current.spaces)
+						spaces_d["prey_target"] = prey_target_space
+						self.observation_spaces[agent] = spaces.Dict(spaces_d)
+					else:
+						self.observation_spaces[agent] = spaces.Dict({
+							"vision": current,
+							"prey_target": prey_target_space,
+						})
+		else:
+			self.YAUTJA_TRACKING_RANGE = 0.0
+
 		# ── Human extraction observation: 2 normalised floats (cr, cc) ──
 		if human_agent is not None and self.include_extraction_map:
 			extraction_target_space = spaces.Box(
@@ -684,6 +706,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		self._refresh_pos_cache()   # positions changed during the native step
 
+		# Defensive team_sizes re-sync. When a whole team is wiped (e.g. humans kill
+		# the yautja), MAgent2's env_step returns done=True and the base class SKIPS
+		# updating team_sizes — leaving it stale, which makes the next set_action read
+		# past the action array and segfault. Recompute from the live C++ counts.
+		self.team_sizes = [self.env.get_num(handle) for handle in self.handles]
+
 		# Strip zombies from every returned dict – callers must not see them
 		if active_zombies:
 			for z in active_zombies:
@@ -698,6 +726,24 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					self.agents.remove(z)
 
 		self.elapsed_steps += 1
+
+		# ── Humans eliminated the predator → they win and "escape" ──
+		# When a whole team is wiped, MAgent2 ends the game (done=True), marks every
+		# agent terminated, and won't keep simulating a yautja-free world. We honor the
+		# intent — killing the predator should pay off, not cap the humans' reward — by
+		# granting each surviving human an escape reward (== an extraction) and ending
+		# the episode cleanly. (Returning empty observations so callers stop stepping;
+		# the team_sizes re-sync above already prevents the stale-array segfault.)
+		if self.n_yautja > 0 and not any("yautja" in n for n in self._pos_cache):
+			survivors = [h for h in pre_human_pos if h in self._pos_cache]
+			if survivors:
+				escape_reward = float(self.agent_cfg["humans"]["extraction_reward"])
+				for h in survivors:
+					rewards[h] = rewards.get(h, 0.0) + escape_reward
+					terminations[h] = True
+				self.agents.clear()
+				self._zombie_agents.clear()
+				return {}, rewards, terminations, truncations, infos
 
 		# ── 3. Resolve Custom Plasma Damage & Elimination Post-Step ──
 		for shooter_id, target_id in plasma_targets.items():
@@ -808,17 +854,17 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		observations = self._apply_cloak_mask(observations)
 		observations = self._augment_observations(observations)
 
-		# End the episode as soon as every human is dead (in Python state).
-		# Zombie humans in C++ don't count — they're already excluded from self.agents.
+		# End the episode as soon as every human is gone (dead or extracted): the
+		# remaining yautja are truncated and the episode is over.
 		if self.agents and not any("human" in a for a in self.agents):
 			for a in list(self.agents):
 				truncations[a] = True
-				# Track remaining agents (e.g. yautja) as zombies so that if the
-				# caller makes one extra env.step() before detecting episode end,
-				# the action array stays correctly sized and the step returns obs={}
-				# which properly signals episode termination.
-				self._zombie_agents.add(a)
 			self.agents.clear()
+
+		# Episode over (no agents left, by any path) → return empty observations so
+		# callers' `if not obs` loop-termination fires cleanly without an extra step().
+		if not self.agents:
+			observations = {}
 
 		return observations, rewards, terminations, truncations, infos
 
@@ -1009,11 +1055,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		updated: Dict[str, Any] = {}
 
 		for agent_id, obs in observations.items():
-			if "yautja" in agent_id and self.include_noise_map:
-				updated[agent_id] = {
-					"vision": obs,
-					"noise": self._build_noise_vector(agent_id),
-				}
+			if "yautja" in agent_id:
+				# Order must match the obs-space construction: vision, [noise], prey_target
+				d: Dict[str, Any] = {"vision": obs}
+				if self.include_noise_map:
+					d["noise"] = self._build_noise_vector(agent_id)
+				d["prey_target"] = self._build_prey_target(agent_id)
+				updated[agent_id] = d
 			elif "human" in agent_id and self.include_extraction_map:
 				updated[agent_id] = {
 					"vision": obs,
@@ -1064,6 +1112,36 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		cx = float(np.mean([pos[0] for pos in zone]))  # x / col centroid
 		cy = float(np.mean([pos[1] for pos in zone]))  # y / row centroid
 		return np.array([cx / self.map_size, cy / self.map_size], dtype=np.float32)
+
+	def _build_prey_target(self, agent_id: str) -> np.ndarray:
+		"""Normalised relative direction from this yautja to the nearest (live,
+		non-extracted) human, gated by YAUTJA_TRACKING_RANGE. Returns [0, 0] when no
+		human is within range — the predator's 'tracking sense'. This is the yautja's
+		analogue of the humans' extraction_target: without it the predator has no
+		observation telling it where its prey is, so pursuit cannot be learned."""
+		y_pos = self._get_agent_position(agent_id)
+		if y_pos is None:
+			return np.zeros(2, dtype=np.float32)
+
+		nearest = None
+		nearest_d = None
+		for h in self.agents:
+			if "human" not in h:
+				continue
+			h_pos = self._get_agent_position(h)
+			if h_pos is None:
+				continue
+			d = math.hypot(h_pos[0] - y_pos[0], h_pos[1] - y_pos[1])
+			if nearest_d is None or d < nearest_d:
+				nearest_d = d
+				nearest = h_pos
+
+		if nearest is None or nearest_d > self.YAUTJA_TRACKING_RANGE:
+			return np.zeros(2, dtype=np.float32)
+
+		dx = (nearest[0] - y_pos[0]) / self.map_size
+		dy = (nearest[1] - y_pos[1]) / self.map_size
+		return np.array([np.clip(dx, -1.0, 1.0), np.clip(dy, -1.0, 1.0)], dtype=np.float32)
 
 	def _add_noise_event(self, pos: Tuple[int, int], radius_override: Optional[int] = None):
 		self.noise_events.append({
