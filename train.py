@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
+
+faulthandler.enable()
 
 import numpy as np
 import torch
@@ -121,13 +124,22 @@ def train_dqn(args):
 	yautja_memory = ReplayBuffer(max_size=args.memory_size, device=args.device)
 
 	SHAPE_COEF = float(getattr(args, "shape_coef", 25.0))
+	move_bias  = float(getattr(args, "move_bias", 0.0))
 
 	checkpoint_steps = sorted(getattr(args, "checkpoint_steps", None) or [])
 
+	# Precompute move-action IDs for humans so biased exploration doesn't need
+	# to recompute them every step. Attack action IDs come from the env itself
+	# (already derived from the loaded config), so this stays in sync automatically.
+	inner_env = env.unwrapped
+	human_action_n  = env.action_spaces[human_ids[0]].n
+	human_move_ids  = np.array(
+		[a for a in range(human_action_n) if a not in inner_env.HUMAN_ATTACK_ACTION_IDS],
+		dtype=np.int64,
+	)
+
 	total_steps = 0
 	pbar = tqdm(total=args.episodes, desc="DQN episodes", unit="ep")
-
-	inner_env = env.unwrapped
 
 	for episode in range(args.episodes):
 		obs, _ = env.reset()
@@ -143,8 +155,17 @@ def train_dqn(args):
 			for agent_id in prev_agents:
 				agent = human_agent if agent_id.startswith("human") else yautja_agent
 				flat_obs = _flatten_obs(prev_obs[agent_id])
-				action = np.asarray(agent.get_action(flat_obs, epsilon))
-				actions[agent_id] = int(action.reshape(-1)[0])
+				if np.random.random() < epsilon:
+					# Biased exploration for humans: move_bias fraction of random
+					# actions are drawn only from movement IDs, avoiding the
+					# attack-heavy uniform distribution that creates camp-and-fire.
+					if agent_id.startswith("human") and move_bias > 0 and np.random.random() < move_bias:
+						chosen = int(np.random.choice(human_move_ids))
+					else:
+						chosen = int(np.random.randint(env.action_spaces[agent_id].n))
+				else:
+					chosen = int(np.asarray(agent.get_action(flat_obs, 0.0)).reshape(-1)[0])
+				actions[agent_id] = chosen
 
 			obs, rewards, terminations, truncations, _ = env.step(actions)
 
@@ -546,6 +567,11 @@ def main():
 	parser.add_argument("--eps-start", type=float, default=1.0)
 	parser.add_argument("--eps-end", type=float, default=0.05)
 	parser.add_argument("--eps-decay", type=float, default=25_000)
+	parser.add_argument("--move-bias", type=float, default=0.0,
+	                    help="DQN only: fraction of random-exploration steps that sample "
+	                         "exclusively from movement actions (0=uniform, 1=always move "
+	                         "when exploring). Reduces attack-heavy bias without altering "
+	                         "the learned Q-function or eval policy.")
 
 	args = parser.parse_args()
 

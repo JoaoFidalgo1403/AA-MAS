@@ -702,6 +702,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			)
 
 		# ── 3. Run the native environment step ──
+		# Re-sync team_sizes immediately before set_action to guard against any
+		# stale count left by _compute_terminates or the zombie re-add above.
+		self.team_sizes = [self.env.get_num(handle) for handle in self.handles]
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
 		self._refresh_pos_cache()   # positions changed during the native step
