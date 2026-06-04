@@ -1126,7 +1126,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		nearest = None
 		nearest_d = None
 		for h in self.agents:
-			if "human" not in h:
+			if "human" not in h or h in self._zombie_agents:
 				continue
 			h_pos = self._get_agent_position(h)
 			if h_pos is None:
