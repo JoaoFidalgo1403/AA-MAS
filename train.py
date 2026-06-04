@@ -50,6 +50,13 @@ def _save_ippo(human_agent, yautja_agent, out_dir: str):
 	yautja_agent.save_checkpoint(os.path.join(out_dir, "yautja_ippo.pt"))
 
 
+def _save_dqn(human_agent, yautja_agent, out_dir: str):
+	"""Save both DQN policies into out_dir (created if needed)."""
+	os.makedirs(out_dir, exist_ok=True)
+	human_agent.save_checkpoint(os.path.join(out_dir, "human_dqn.pt"))
+	yautja_agent.save_checkpoint(os.path.join(out_dir, "yautja_dqn.pt"))
+
+
 def _epsilon_by_step(step: int, eps_start: float, eps_end: float, eps_decay: float) -> float:
 	return float(eps_end + (eps_start - eps_end) * np.exp(-step / max(1.0, eps_decay)))
 
@@ -113,14 +120,19 @@ def train_dqn(args):
 	human_memory = ReplayBuffer(max_size=args.memory_size, device=args.device)
 	yautja_memory = ReplayBuffer(max_size=args.memory_size, device=args.device)
 
+	SHAPE_COEF = float(getattr(args, "shape_coef", 25.0))
+
+	checkpoint_steps = sorted(getattr(args, "checkpoint_steps", None) or [])
+
 	total_steps = 0
 	pbar = tqdm(total=args.episodes, desc="DQN episodes", unit="ep")
-	
+
 	inner_env = env.unwrapped
 
 	for episode in range(args.episodes):
 		obs, _ = env.reset()
 		episode_rewards = {agent_id: 0.0 for agent_id in obs.keys()}
+		prev_potential: Dict[str, float] = {}
 
 		for step in range(args.max_steps):
 			prev_obs = obs
@@ -136,25 +148,33 @@ def train_dqn(args):
 
 			obs, rewards, terminations, truncations, _ = env.step(actions)
 
+			map_size = inner_env.map_size
+
 			for agent_id in prev_agents:
 				done = bool(terminations.get(agent_id, False) or truncations.get(agent_id, False))
 				next_obs = obs.get(agent_id, prev_obs[agent_id])
-				
-				# Reward Shaping
+
 				reward = float(rewards.get(agent_id, 0.0))
 				try:
-					agent_pos = np.array(inner_env._get_agent_position(agent_id))
+					phi = None
 					if agent_id.startswith("human"):
-						if hasattr(inner_env, "extraction_zones") and len(inner_env.extraction_zones) > 0:
-							active_zone = inner_env.extraction_zones[getattr(inner_env, "active_zone_index", 0)]
-							zone_centroid = np.mean(list(active_zone), axis=0)
-							dist_to_zone = np.linalg.norm(agent_pos - zone_centroid)
-							reward += -0.05 * dist_to_zone
+						h_pos = inner_env._get_agent_position(agent_id)
+						if h_pos is not None and inner_env.active_zone_index is not None and inner_env.extraction_zones:
+							zone = inner_env.extraction_zones[inner_env.active_zone_index]
+							centroid = np.mean(zone, axis=0)
+							dist = np.linalg.norm(np.array(h_pos) - centroid)
+							phi = max(0.0, (map_size - dist) / map_size)
 					elif agent_id.startswith("yautja"):
-						human_positions = [np.array(inner_env._get_agent_position(h_id)) for h_id in prev_agents if h_id.startswith("human")]
-						if human_positions:
-							min_dist_to_human = min([np.linalg.norm(agent_pos - h_pos) for h_pos in human_positions])
-							reward += -0.05 * min_dist_to_human
+						y_pos = inner_env._get_agent_position(agent_id)
+						if y_pos is not None:
+							h_positions = [inner_env._get_agent_position(h) for h in prev_agents if h.startswith("human")]
+							h_positions = [p for p in h_positions if p is not None]
+							if h_positions:
+								min_dist = min(np.linalg.norm(np.array(y_pos) - np.array(h)) for h in h_positions)
+								phi = max(0.0, (map_size - min_dist) / map_size)
+					if phi is not None:
+						reward += SHAPE_COEF * (phi - prev_potential.get(agent_id, phi))
+						prev_potential[agent_id] = phi
 				except Exception:
 					pass
 
@@ -178,6 +198,13 @@ def train_dqn(args):
 
 			total_steps += 1
 
+			while checkpoint_steps and total_steps >= checkpoint_steps[0]:
+				milestone = checkpoint_steps.pop(0)
+				if args.save_dir:
+					_save_dqn(human_agent, yautja_agent,
+					          os.path.join(args.save_dir, f"step_{milestone}"))
+					pbar.write(f"✓ checkpoint saved at {milestone} steps")
+
 			if len(human_memory) >= human_agent.batch_size and total_steps % human_agent.learn_step == 0:
 				experiences = human_memory.sample(human_agent.batch_size)
 				human_agent.learn(experiences)
@@ -197,6 +224,9 @@ def train_dqn(args):
 
 	pbar.close()
 	env.close()
+
+	if args.save_dir:
+		_save_dqn(human_agent, yautja_agent, args.save_dir)
 
 
 def train_ippo(args):

@@ -287,7 +287,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		self.NOISE_RADIUS = int(self.env_cfg["noise"]["radius"])
 		self.NOISE_DECAY = int(self.env_cfg["noise"].get("decay_steps", 1))
-		self.NOISE_MAP_SHAPE = (self.map_size, self.map_size)
+		self.NOISE_VECTOR_SLOTS = self.n_humans  # one (x,y) slot per potential human shooter
 		self.include_noise_map = bool(self.env_cfg["channels"].get("noise_map", True))
 		self.include_extraction_map = bool(self.env_cfg["channels"].get("extraction_map", True))
 
@@ -409,9 +409,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		if yautja_agent is not None and self.include_noise_map:
 			noise_space = spaces.Box(
-				low=0.0,
+				low=-1.0,
 				high=1.0,
-				shape=self.NOISE_MAP_SHAPE,
+				shape=(self.NOISE_VECTOR_SLOTS * 2,),
 				dtype=np.float32,
 			)
 			for agent in self.agents:
@@ -1012,7 +1012,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			if "yautja" in agent_id and self.include_noise_map:
 				updated[agent_id] = {
 					"vision": obs,
-					"noise": self._build_noise_map(agent_id),
+					"noise": self._build_noise_vector(agent_id),
 				}
 			elif "human" in agent_id and self.include_extraction_map:
 				updated[agent_id] = {
@@ -1024,28 +1024,33 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		return updated
 
-	def _build_noise_map(self, agent_id: str) -> np.ndarray:
-		noise_map = np.zeros(self.NOISE_MAP_SHAPE, dtype=np.float32)
-		y_pos = self._get_agent_position(agent_id)
-		if y_pos is None:
-			return noise_map
+	def _build_noise_vector(self, agent_id: str) -> np.ndarray:
+		"""Return a flat vector of up to NOISE_VECTOR_SLOTS audible shot offsets.
 
+		Each slot is (dx/NOISE_RADIUS, dy/NOISE_RADIUS) relative to the yautja,
+		in [-1, 1]; unused slots are zero-padded. Events are ordered freshest-first
+		so slot index encodes recency."""
+		vec = np.zeros(self.NOISE_VECTOR_SLOTS * 2, dtype=np.float32)
+		y_pos = self._get_agent_position(agent_id)
+		if y_pos is None or not self.noise_events:
+			return vec
+
+		audible = []
 		for event in self.noise_events:
 			n_pos = event["pos"]
 			radius = int(event.get("radius") or self.NOISE_RADIUS)
-			radius_sq = radius * radius
-			dr = n_pos[0] - y_pos[0]
-			dc = n_pos[1] - y_pos[1]
-			if dr * dr + dc * dc <= radius_sq:
-				if 0 <= n_pos[0] < self.map_size and 0 <= n_pos[1] < self.map_size:
-					# Fade with remaining ttl → fresher noise is brighter, giving the
-					# yautja a temporal gradient (a trail) to follow rather than a
-					# single binary blip that disappears after one step.
-					intensity = max(noise_map[n_pos[0], n_pos[1]],
-					                event["ttl"] / max(1, self.NOISE_DECAY))
-					noise_map[n_pos[0], n_pos[1]] = float(intensity)
+			dx = n_pos[0] - y_pos[0]
+			dy = n_pos[1] - y_pos[1]
+			if dx * dx + dy * dy <= radius * radius:
+				audible.append((event["ttl"], dx, dy, radius))
 
-		return noise_map
+		audible.sort(key=lambda t: t[0], reverse=True)
+		for i, (_, dx, dy, radius) in enumerate(audible[: self.NOISE_VECTOR_SLOTS]):
+			norm = float(max(1, radius))
+			vec[i * 2]     = float(dx) / norm
+			vec[i * 2 + 1] = float(dy) / norm
+
+		return vec
 
 	def _build_extraction_target(self) -> np.ndarray:
 		"""Return the normalised centroid of the active extraction zone as a
