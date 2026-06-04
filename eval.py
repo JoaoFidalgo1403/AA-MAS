@@ -64,6 +64,35 @@ def _group_agent_ids(agent_ids: List[str]) -> Tuple[List[str], List[str]]:
     return humans, yautja
 
 
+def _grab_frame(env):
+    """Return the current render surface as an (H, W, 3) uint8 array, or None."""
+    import pygame
+    surface = env.unwrapped._render_surface
+    if surface is None:
+        return None
+    arr = pygame.surfarray.array3d(surface)   # pygame gives (W, H, 3)
+    return np.transpose(arr, (1, 0, 2))        # -> (H, W, 3)
+
+
+def _save_gif(frames: List[np.ndarray], path: str, fps: int):
+    """Write captured frames to an animated GIF using PIL."""
+    if not frames:
+        print(f"  [gif] no frames captured — nothing written to {path}")
+        return
+    from PIL import Image
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    images = [Image.fromarray(f) for f in frames]
+    images[0].save(
+        path,
+        save_all=True,
+        append_images=images[1:],
+        duration=int(1000 / max(1, fps)),
+        loop=0,
+    )
+    print(f"  [gif] saved {len(frames)} frames → {path}")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Loaders
 # ─────────────────────────────────────────────────────────────────────────────
@@ -134,6 +163,11 @@ def run_eval(args):
     print(f"  EVAL — {args.algo.upper()} | {args.episodes} episodes")
     print(sep)
 
+    # Capture the first `gif_episodes` consecutive episodes into one GIF
+    # (clamped so it never exceeds the number of episodes actually run).
+    gif_episodes = max(1, min(args.gif_episodes, args.episodes))
+    gif_frames: List[np.ndarray] = []
+
     for ep in range(args.episodes):
         obs, _ = env.reset()
         ep_rewards = {aid: 0.0 for aid in agent_ids}
@@ -141,6 +175,10 @@ def run_eval(args):
 
         while steps < env.max_cycles:
             env.render()
+            if args.gif and ep < gif_episodes:
+                frame = _grab_frame(env)
+                if frame is not None:
+                    gif_frames.append(frame)
             time.sleep(frame_delay)
 
             actions = {}
@@ -165,6 +203,10 @@ def run_eval(args):
 
             if not obs:  # all agents terminated or truncated
                 break
+
+        # Save the GIF once the last captured episode finishes
+        if args.gif and ep == gif_episodes - 1:
+            _save_gif(gif_frames, args.gif, args.gif_fps)
 
         human_sum  = sum(ep_rewards[a] for a in human_ids)
         yautja_sum = sum(ep_rewards[a] for a in yautja_ids)
@@ -201,6 +243,9 @@ def main():
     parser.add_argument("--map-size",    type=int, default=50,   help="Must match the value used during training")
     parser.add_argument("--n-humans",    type=int, default=10,    help="Must match the value used during training")
     parser.add_argument("--n-yautja",    type=int, default=1,    help="Must match the value used during training")
+    parser.add_argument("--gif",          type=str, default=None, help="Path to save a GIF (e.g. runs/phase_1M.gif)")
+    parser.add_argument("--gif-fps",      type=int, default=15,   help="Playback FPS of the saved GIF")
+    parser.add_argument("--gif-episodes", type=int, default=1,    help="Number of consecutive episodes (from the first) to capture into the GIF")
     args = parser.parse_args()
     run_eval(args)
 

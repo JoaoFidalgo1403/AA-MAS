@@ -6,28 +6,30 @@ humans:
   attack_range: 3
   step_recover: 0.0
   # ── Process rewards (small nudges — must not swamp the mission outcome) ──
-  step_reward: -0.02          # mild anti-stall pressure
+  step_reward: -0.005         # subordinate to ±5 terminal (≈ -5 over a full 1000-step episode)
   attack_penalty: 0.0         # whiffs no longer pollute eval scores; discipline taught via training-only WHIFF_PENALTY
   attack_reward: 0.2          # small per-hit nudge for damaging the predator
-  # ── Terminal / mission rewards (zero-sum core) ──
-  dead_penalty: -5.0          # symmetric with yautja kill_reward (+5)
-  extraction_reward: 50.0     # the human win condition (yautja loses 50 to match)
-  kill_reward: 50.0           # killing the predator = total victory (symmetric w/ yautja death)
+  # ── Terminal / mission rewards (zero-sum, ±5 symmetric) ──
+  dead_penalty: -5.0          # killed by yautja  (yautja gets +5)
+  extraction_reward: 5.0      # extracting        (yautja loses 5 — wired symmetrically in env.py)
+  kill_reward: 20.0           # killing the predator (see note — bigger than one extraction, drives the co-op stretch goal)
 
 yautja:
-  hp: 300
+  hp: 100
   speed: 2
   damage: 80
   view_range: 7
   attack_range: 1
   step_recover: 0.0
   # ── Process rewards (small nudges) ──
-  step_reward: -0.02          # mild pressure to pursue & finish
+  step_reward: -0.005         # subordinate to ±5 terminal
   attack_penalty: 0.0
   attack_reward: 0.2          # small per-hit nudge, pulls it into melee
-  # ── Terminal / mission rewards (zero-sum core) ──
+  # ── Terminal / mission rewards (zero-sum, ±5 symmetric) ──
   kill_reward: 5.0            # per human killed (symmetric w/ human dead_penalty -5)
-  dead_penalty: -50.0         # being killed = total human victory (symmetric w/ human kill_reward +50)
+  dead_penalty: -20.0         # being killed (symmetric w/ human kill_reward +20)
+  # ── Perception ──
+  tracking_range: 50          # cells within which the predator senses nearest prey (prey_target obs); lower = harder search
   cloak:
     duration: 20
     cooldown: 40

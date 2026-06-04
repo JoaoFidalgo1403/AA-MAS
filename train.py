@@ -499,14 +499,16 @@ def main():
 	parser.add_argument("--save-dir", type=str, default=None)
 	parser.add_argument("--checkpoint-steps", type=lambda s: [int(x) for x in s.split(",") if x.strip()],
 	                    default=[], help="Comma-separated step counts to snapshot policies, e.g. 500000,700000,850000,1000000")
-	parser.add_argument("--shape-coef", type=float, default=25.0,
+	parser.add_argument("--shape-coef", type=float, default=12.0,
 	                    help="Potential-based shaping strength (higher = stronger pull to objective; ~25 gives 0.5/cell on a 50-map)")
-	parser.add_argument("--kill-bonus", type=float, default=15.0,
+	parser.add_argument("--kill-bonus", type=float, default=5.0,
 	                    help="Training-only yautja reward per human killed (teaches commitment; not in eval)")
 	parser.add_argument("--whiff-penalty", type=float, default=-0.2,
 	                    help="Training-only human penalty for attacking with no yautja in range (not in eval)")
 	parser.add_argument("--resume", type=str, default=None,
 	                    help="Checkpoint dir (with human_ippo.pt + yautja_ippo.pt) to resume weights from; --max-steps is then ADDITIONAL steps")
+	parser.add_argument("--log-csv", type=str, default=None,
+	                    help="Write per-episode rewards (episode,total_steps,human_reward,yautja_reward) to this CSV for plotting the learning curve")
 	parser.add_argument("--map-size", type=int, default=50,   help="Map size — smaller = faster interactions")
 	parser.add_argument("--n-humans", type=int, default=10,    help="Number of human agents")
 	parser.add_argument("--n-yautja", type=int, default=1,    help="Number of yautja agents")
