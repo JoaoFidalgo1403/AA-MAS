@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import faulthandler
 import os
 from pathlib import Path
 from typing import Dict, List, Tuple
-
-faulthandler.enable()
 
 import numpy as np
 import torch
@@ -468,7 +465,7 @@ def train_ippo(args):
 				r    = float(reward.get(a_id, 0.0))
 				r   += STEP_REWARD_HUMAN if a_id.startswith("human") else STEP_REWARD_YAUTJA
 
-				# ── Dense reward shaping (potential-based) ────────────────
+				# Dense reward shaping (potential-based)
 				# phi ∈ [0, 1] is a proximity potential (1 = at the goal). The
 				# reward is SHAPE_COEF · (phi_now − phi_prev), so it pays for
 				# *progress* and telescopes to a small bounded total per episode
@@ -503,10 +500,8 @@ def train_ippo(args):
 						prev_potential[a_id] = phi
 				except Exception:
 					pass
-				# ─────────────────────────────────────────────────────────
-
-				# ── Training-only behaviour shaping (NOT applied in eval, so it
-				#    teaches commitment/discipline without polluting eval scores) ──
+				# Training-only behaviour shaping (not applied in eval, so it
+				# teaches commitment/discipline without polluting eval scores)
 				try:
 					if a_id.startswith("yautja"):
 						# Kill bonus: humans that terminated this step but did NOT
@@ -540,8 +535,6 @@ def train_ippo(args):
 								r += WHIFF_PENALTY   # negative
 				except Exception:
 					pass
-				# ─────────────────────────────────────────────────────────
-
 				reward_b[a_id].append(r)
 				done_b[a_id].append(done)
 

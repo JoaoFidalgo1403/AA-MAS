@@ -35,7 +35,7 @@ yautja:
     cooldown: 40
     reveal_distance: 2
   plasma:
-    range: 4                  # Euclidean circle radius
+    range: 4                  # Center of the hitbox has range 4, but it can hit targets slightly beyond that due to the circular area of effect.
     damage: 40
     cooldown: 100
     breaks_cloak: true

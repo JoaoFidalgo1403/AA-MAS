@@ -32,6 +32,7 @@ RENDER_COLORS = {
 
 RENDER_CELL_SIZE = 8
 RENDER_FPS       = 30
+RENDER_BANNER_H  = 30
 
 
 DEFAULT_AGENT_CONFIG = {
@@ -252,8 +253,6 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				f"in the top-left cell (map_size={self.map_size}). "
 				f"Reduce n_humans or increase map_size."
 			)
-		# ---------------------------------------------------------------
-
 		config = get_config(self.map_size, seed, self.agent_cfg)
 		env = magent2.GridWorld(config)
 
@@ -294,7 +293,6 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.rock_pos: set[Tuple[int, int]] = set()
 		self.extraction_zones: List[List[Tuple[int, int]]] = []
 		self.active_zone_index: Optional[int] = None
-		self.zone_cycle_index = 0
 		# Agents killed by plasma that are still alive in C++ (remove_agents API absent).
 		# Tracked persistently so the render and step logic can exclude them.
 		self._zombie_agents: set = set()
@@ -312,7 +310,6 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.plasma_cooldowns: Dict[str, int] = {}
 		self.medicomp_stay: Dict[str, int] = {}
 		self.extraction_counters: Dict[str, int] = {}
-		self.extracted_agents: set[str] = set()
 		self.last_extracted = []
 		self.elapsed_steps = 0
 		self._agent_flash_effects: Dict[str, Dict[str, Any]] = {}
@@ -326,8 +323,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			self.map_size,
 			self.max_cycles,
 			reward_range,
-			False,
-			False,
+			False,        # minimap_mode
+			False,        # extra_features
 			render_mode,
 		)
 
@@ -343,7 +340,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if "yautja" in agent:
 					self.action_spaces[agent] = spaces.Discrete(self.BASE_YAUTJA_ACTION_N + 2)
 
-			# Melee attack action IDs (moves first, then attacks — MAgent2 convention)
+			# Melee attack action IDs (moves first, then attacks from MAgent2 convention)
 			yautja_speed     = int(self.agent_cfg["yautja"]["speed"])
 			yautja_atk_range = int(self.agent_cfg["yautja"]["attack_range"])
 			n_move_actions = sum(
@@ -389,7 +386,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		# Yautja obs space: vision + optional noise vector + prey_target direction.
 		# prey_target mirrors humans' extraction_target: without a goal-pointer the
-		# yautja is blind to its prey outside vision range and cannot learn to pursue.
+		#  yautja is blind to its prey outside vision range and cannot learn to pursue.
 		if yautja_agent is not None:
 			self.YAUTJA_TRACKING_RANGE = float(self.agent_cfg["yautja"].get("tracking_range", self.map_size))
 			for agent in self.agents:
@@ -398,20 +395,20 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					if self.include_noise_map:
 						obs_d["noise"] = spaces.Box(
 							low=-1.0, high=1.0,
-							shape=(self.NOISE_VECTOR_SLOTS * 2,),
+							shape=(self.NOISE_VECTOR_SLOTS * 2,), # (x,y) pairs for each potential human shooter
 							dtype=np.float32,
 						)
-					obs_d["prey_target"] = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
+					obs_d["prey_target"] = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32) # One (x,y) vector pointing towards the closest human within tracking range
 					self.observation_spaces[agent] = spaces.Dict(obs_d)
 		else:
 			self.YAUTJA_TRACKING_RANGE = 0.0
 
-		# ── Human extraction observation: relative direction to zone centroid ──
+		# Human extraction observation: relative direction to zone center
 		if human_agent is not None and self.include_extraction_map:
 			extraction_target_space = spaces.Box(
 				low=-1.0,
 				high=1.0,
-				shape=(2,),
+				shape=(2,), # One (x,y) vector pointing towards the center of the extraction zone
 				dtype=np.float32,
 			)
 			for agent in self.agents:
@@ -421,12 +418,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 						"extraction_target": extraction_target_space,
 					})
 
+	# Useless Optional stuff, it's just because the Gymnasium API requires it in the signature.
 	def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None):
 		"""Reset to a new episode, reinitialise all trackers, and return the first observations."""
 		if seed is not None:
 			self.rng = np.random.default_rng(seed)
 			self.seed_value = seed
 
+		# This is just defensive, because some MAgent2 version returned '(observations, infos)' and the current one returns 'observations' only.
 		reset_result = super().reset(seed=seed, options=options)
 		if isinstance(reset_result, tuple) and len(reset_result) == 2:
 			observations, infos = reset_result
@@ -441,19 +440,17 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		# corrupts memory and produces a segfault hundreds of steps later.
 		self.team_sizes = [self.env.get_num(handle) for handle in self.handles]
 
+		# Cleanup
 		self._refresh_pos_cache()
-
 		self.cloaked_agents.clear()
 		self.cloak_timers.clear()
 		self.cloak_cooldowns.clear()
 		self.plasma_cooldowns.clear()
 		self.medicomp_stay.clear()
 		self.extraction_counters = {agent: 0 for agent in self.agents if "human" in agent}
-		self.extracted_agents.clear()
 		self.last_extracted = []
 		self.noise_events.clear()
 		self.active_zone_index = None
-		self.zone_cycle_index = 0
 		self.elapsed_steps = 0
 		self._zombie_agents.clear()
 		self._agent_flash_effects.clear()
@@ -468,17 +465,16 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		observations = self._apply_cloak_mask(observations)
 		observations = self._augment_observations(observations)
 
-		# ── pygame window setup ───────────────────────────────────────────
+		# pygame window setup
 		if self.render_mode == "human":
 			if not pygame.get_init():
 				pygame.init()
 			size = self.map_size * RENDER_CELL_SIZE
 			if self._render_surface is None:
-				self._render_surface = pygame.display.set_mode((size, size))
+				self._render_surface = pygame.display.set_mode((size, size + RENDER_BANNER_H))
 				pygame.display.set_caption("Yautja vs Humans")
 			if self._render_clock is None:
 				self._render_clock = pygame.time.Clock()
-		# ─────────────────────────────────────────────────────────────────
 
 		return observations, infos
 
@@ -497,12 +493,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			return
 		surface.fill(RENDER_COLORS["background"])
 
-		banner_height = 30
-		pygame.draw.rect(surface, (0, 0, 0), (0, 0, self.map_size * RENDER_CELL_SIZE, banner_height))
-		
+		pygame.draw.rect(surface, (0, 0, 0), (0, 0, self.map_size * RENDER_CELL_SIZE, RENDER_BANNER_H))
+
 		if pygame.font.get_init():
 			if self._render_font is None:
 				self._render_font = pygame.font.SysFont("Arial", 18, bold=True)
+
 			# Exclude zombies (extracted / plasma-killed agents still alive in C++).
 			# The base class re-renders mid-step while zombies are temporarily back
 			# in self.agents, so counting them would flicker the banner back to 10.
@@ -512,7 +508,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			text_surf = self._render_font.render(status_text, True, (255, 255, 255))
 			surface.blit(text_surf, (10, 5))
 
-		offset = banner_height 
+		offset = RENDER_BANNER_H
 
 		for (x, y) in self.foliage_pos:
 			pygame.draw.rect(surface, RENDER_COLORS["foliage"],
@@ -562,7 +558,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			cy = y * RENDER_CELL_SIZE + RENDER_CELL_SIZE // 2 + offset
 			pygame.draw.circle(surface, color, (cx, cy), circle_radius)
 
-		pygame.display.flip()
+		pygame.display.flip() # Update the full display surface to screen
 		if self._render_clock is not None:
 			self._render_clock.tick(RENDER_FPS)
 
@@ -589,7 +585,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		pre_human_hp = {agent_id: self._get_agent_hp(agent_id) for agent_id in self.agents if "human" in agent_id}
 		pre_human_pos = {agent_id: self._get_agent_position(agent_id) for agent_id in self.agents if "human" in agent_id}
 
-		self._update_extraction_activation()
+		self._update_extraction_activation() # Sort of useless since uptime is 100% and the first zone activates at step 0
+											 # Kept here in case we change back the extraction zone logic
 		self._tick_noise_events()
 
 		for agent_id, action in actions.items():
@@ -605,7 +602,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				# Orange blink on a melee attack (mirrors the humans' yellow flash).
 				self._add_agent_flash(agent_id, RENDER_COLORS["flash_melee"], ttl=1)
 
-		# ── 1. Intercept Plasma Shooters & LOCK TARGETS PRE-STEP ──
+		# 1. Intercept plasma/cloak actions and lock targets pre-step
 		plasma_targets = {}  # Maps: shooter_id -> target_id
 		for agent_id, action in list(actions.items()):
 			if "yautja" not in agent_id:
@@ -627,7 +624,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 							if t_pos is None:
 								continue
 							
-							dist = math.sqrt((pos[0] - t_pos[0]) ** 2 + (pos[1] - t_pos[1]) ** 2)
+							# Using Euclidean distance for consistency since MAgent2's CircleRange uses Euclidean distance too.
+							dist = math.hypot(pos[0] - t_pos[0], pos[1] - t_pos[1]) # Hypotenuse = sqrt(dx^2 + dy^2)
 							if dist <= self.PLASMA_RANGE and not self._is_vision_blocked(pos, t_pos, is_thermal=True):
 								if dist < min_dist:
 									min_dist = dist
@@ -646,9 +644,9 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if agent_id not in self.cloaked_agents and self.cloak_cooldowns.get(agent_id, 0) == 0:
 					self.cloaked_agents.add(agent_id)
 					self.cloak_timers[agent_id] = self.CLOAK_DURATION
-				actions[agent_id] = 6
+				actions[agent_id] = 6  # idle during C++ step — cloak is handled in Python only
 
-		# ── 2. Zombie management ──
+		# 2. Zombie management
 		# remove_agents / set_agent_hp don't exist in this MAgent2 build, so plasma
 		# victims remain alive in C++ after being removed from self.agents.  Before
 		# calling super().step() we must re-insert them with idle actions so that
@@ -664,13 +662,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		active_zombies = self._zombie_agents.copy()
 		if active_zombies:
 			for z in active_zombies:
-				actions.setdefault(z, 0)    # idle – action 0 = move(0,0), no attack
+				actions.setdefault(z, 0)    # idle is action 0 = move(0,0), no attack
 			self.agents = sorted(
 				self.agents + [z for z in active_zombies if z not in self.agents],
 				key=lambda a: self.possible_agents.index(a),
 			)
 
-		# ── 3. Run the native environment step ──
+		# 3. Run the native environment step
 		# Derive team_sizes from the same ids_per_handle snapshot used above so
 		# len(self.agents) == sum(team_sizes) is guaranteed by construction.
 		# Also give every agent in self.agents a valid action — any agent that
@@ -704,7 +702,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		self.elapsed_steps += 1
 
-		# ── Humans eliminated the predator → they win and "escape" ──
+		# Humans eliminated the predator - they win and "escape"
 		# When a whole team is wiped, MAgent2 ends the game (done=True), marks every
 		# agent terminated, and won't keep simulating a yautja-free world. We honor the
 		# intent — killing the predator should pay off, not cap the humans' reward — by
@@ -722,13 +720,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				self._zombie_agents.clear()
 				return {}, rewards, terminations, truncations, infos
 
-		# ── 4. Resolve Custom Plasma Damage & Elimination Post-Step ──
+		# 4. Resolve custom plasma damage and elimination post-step
 		for shooter_id, target_id in plasma_targets.items():
 			if target_id in self.agents:
-				splash_r = 2
+				splash_r = 2 # This is the radius around the impact point, hits 13 cells total including the center.
 				impact_pos = self._get_agent_position(target_id)
 				if impact_pos is not None:
 					self._add_plasma_flash(impact_pos, splash_radius=splash_r, ttl=3)
+					# the ttl is purely for the graphical representation
 
 				if impact_pos is not None:
 					aoe_victims = []
@@ -767,7 +766,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if last_pos is not None:
 					self._add_cell_flash(last_pos, RENDER_COLORS["flash_hit"], ttl=2)
 
-		# ── 5. Apply Cooldowns, Medicomp, & Extraction Updates ──
+		# 5. Apply cooldowns, medicomp, and extraction
 		for agent_id in self.agents:
 			if "yautja" in agent_id:
 				if agent_id in self.cloaked_agents:
@@ -822,7 +821,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				truncations[a] = True
 			self.agents.clear()
 
-		# Episode over (no agents left, by any path) → return empty observations so
+		# Episode over (no agents left, by any path) -> return empty observations so
 		# callers' `if not obs` loop-termination fires cleanly without an extra step().
 		if not self.agents:
 			observations = {}
@@ -836,9 +835,11 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.rock_pos = set()
 		self.extraction_zones = []
 
-		# 1. ── Yautja spawns in the centre ───────────────────────────────
+		# 1. Yautja spawns in the centre
 		y_start_r = map_size // 2
 		y_start_c = map_size // 2
+		
+		# Handle multiple yautjas by spawning them in a square pattern
 		y_side = int(math.ceil(math.sqrt(self.n_yautja)))
 		yautja_pos = []
 		for i in range(self.n_yautja):
@@ -847,38 +848,35 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			yautja_pos.append((col, row))     # (x, y) = (col, row)
 		env.add_agents(handles[0], method="custom", pos=yautja_pos)
 
-		# 2. ── Humans spawn randomly inside the top-left 3×3 grid cell ──
+		# 2. Humans spawn randomly inside the top-left 3x3 grid cell
 		cell = map_size // 3
 		border_margin = 1
 		candidate_positions = [
 			(x, y)
 			for x in range(border_margin, cell)
 			for y in range(border_margin, cell)
-			if (x, y) not in set(yautja_pos)
+			if (x, y) not in set(yautja_pos) # Safety check that should never trigger
 		]
 		self.rng.shuffle(candidate_positions)
 		human_pos = candidate_positions[: self.n_humans]
 		env.add_agents(handles[1], method="custom", pos=human_pos)
 
-		# 3. ── Generate Extraction Zones First ───────────────────────────
+		# 3. Generate extraction zones
 		self._generate_extraction_zones()
 
-		# 4. ── Create Reservation Set (including extraction buffers) ─────
+		# 4. Build reservation set (agent spawn positions + extraction buffers)
 		reserved_pos = set(yautja_pos) | set(human_pos)
 
-		# Add extraction zones and their surrounding +1/+1 buffer to reserved positions
+		# Reserve extraction zones plus a 1-cell border around them
 		for zone in self.extraction_zones:
 			for (zx, zy) in zone:
-				# Loop from -1 to +1 around every cell in the extraction zone
 				for dx in range(-1, 2):
 					for dy in range(-1, 2):
-						bx = zx + dx
-						by = zy + dy
-						# Only reserve if it falls within the actual map boundaries
+						bx, by = zx + dx, zy + dy
 						if 0 <= bx < map_size and 0 <= by < map_size:
 							reserved_pos.add((bx, by))
 
-		# 5. ── Obstacles (Skipping reserved/extraction areas) ────────────
+		# 5. Scatter obstacles, skipping reserved positions
 		for y in range(map_size):
 			for x in range(map_size):
 				if (x, y) in reserved_pos:
@@ -967,7 +965,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 	def _apply_vision_rules(self, observations: Dict[str, np.ndarray]):
 		"""Zero out observation cells hidden behind obstacles (Bresenham LOS trace; thermal vision ignores foliage)."""
-		# No obstacles → line of sight can never be blocked; skip entirely.
+		# No obstacles -> line of sight can never be blocked; skip entirely.
 		if not self.rock_pos and not self.foliage_pos:
 			return observations
 
@@ -979,9 +977,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			is_thermal = "yautja" in agent_id
 			center = obs.shape[0] // 2
 
-			# Only cells that actually contain something can be affected — zeroing an
-			# already-empty cell is a no-op. Occupied cells are a small fraction of
-			# the view (~7-11%), so this cuts LOS traces by ~10x with identical result.
+			# Only cells that actually contain something can be affected. zeroing an
+			# already-empty cell is a no-op.
 			for row, col in np.argwhere(np.any(obs != 0, axis=2)):
 				gx = pos[0] + (int(col) - center)  # world x (col) of this obs cell
 				gy = pos[1] + (int(row) - center)  # world y (row) of this obs cell
@@ -1006,7 +1003,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				y_pos = self._get_agent_position(cloaked_id)
 				if y_pos is None:
 					continue
-				dist = abs(y_pos[0] - human_pos[0]) + abs(y_pos[1] - human_pos[1])
+				dist = math.hypot(y_pos[0] - human_pos[0], y_pos[1] - human_pos[1]) # Euclidean distance
 				if dist <= self.CLOAK_REVEAL_DISTANCE:
 					continue
 
@@ -1103,7 +1100,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			h_pos = self._get_agent_position(h)
 			if h_pos is None:
 				continue
-			d = math.hypot(h_pos[0] - y_pos[0], h_pos[1] - y_pos[1])
+			d = math.hypot(h_pos[0] - y_pos[0], h_pos[1] - y_pos[1]) # Euclidean distance
 			if nearest_d is None or d < nearest_d:
 				nearest_d = d
 				nearest = h_pos
