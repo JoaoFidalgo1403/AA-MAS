@@ -443,10 +443,10 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		else:
 			self.YAUTJA_TRACKING_RANGE = 0.0
 
-		# ── Human extraction observation: 2 normalised floats (cr, cc) ──
+		# ── Human extraction observation: relative direction to zone centroid ──
 		if human_agent is not None and self.include_extraction_map:
 			extraction_target_space = spaces.Box(
-				low=0.0,
+				low=-1.0,
 				high=1.0,
 				shape=(2,),
 				dtype=np.float32,
@@ -685,11 +685,12 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		# victims remain alive in C++ after being removed from self.agents.  Before
 		# calling super().step() we must re-insert them with idle actions so that
 		# set_action receives an array of the right length (prevents segfault).
-		# We use self._zombie_agents (populated by the plasma code below) to avoid
-		# re-deriving the set from C++ state on every step.
+		# Use a single get_agent_id call per handle to derive both cpp_alive and
+		# team_sizes from the same snapshot — avoids any get_agent_id / get_num
+		# divergence that could leave team_sizes inconsistent with self.agents length.
+		ids_per_handle = [self.env.get_agent_id(handle) for handle in self.handles]
 		cpp_alive = {self.possible_agents[gid]
-		             for handle in self.handles
-		             for gid in self.env.get_agent_id(handle)}
+		             for ids in ids_per_handle for gid in ids}
 		# Drop zombies that already died naturally (no longer in C++)
 		self._zombie_agents &= cpp_alive
 		active_zombies = self._zombie_agents.copy()
@@ -702,9 +703,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			)
 
 		# ── 3. Run the native environment step ──
-		# Re-sync team_sizes immediately before set_action to guard against any
-		# stale count left by _compute_terminates or the zombie re-add above.
-		self.team_sizes = [self.env.get_num(handle) for handle in self.handles]
+		# Derive team_sizes from the same ids_per_handle snapshot used above so
+		# len(self.agents) == sum(team_sizes) is guaranteed by construction.
+		# Also give every agent in self.agents a valid action — any agent that
+		# slipped through tracking would otherwise get action -1, which C++ treats
+		# as 0xFFFFFFFF and reads far out of bounds, crashing in env_step.
+		self.team_sizes = [len(ids) for ids in ids_per_handle]
+		for agent in self.agents:
+			actions.setdefault(agent, 0)
 		observations, rewards, terminations, truncations, infos = super().step(actions)
 
 		self._refresh_pos_cache()   # positions changed during the native step
@@ -1054,7 +1060,6 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return observations
 
 	def _augment_observations(self, observations: Dict[str, np.ndarray]):
-		extraction_target = self._build_extraction_target() if self.include_extraction_map else None
 		updated: Dict[str, Any] = {}
 
 		for agent_id, obs in observations.items():
@@ -1068,7 +1073,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			elif "human" in agent_id and self.include_extraction_map:
 				updated[agent_id] = {
 					"vision": obs,
-					"extraction_target": extraction_target,
+					"extraction_target": self._build_extraction_target(agent_id),
 				}
 			else:
 				updated[agent_id] = obs
@@ -1103,18 +1108,23 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		return vec
 
-	def _build_extraction_target(self) -> np.ndarray:
-		"""Return the normalised centroid of the active extraction zone as a
-		shape-(2,) float32 array: [cx / map_size, cy / map_size] where cx is
-		the x (col) centroid and cy is the y (row) centroid.
-		Returns [0, 0] when no zone is active (inactive phase)."""
+	def _build_extraction_target(self, agent_id: str) -> np.ndarray:
+		"""Return the normalised relative direction from this human to the active
+		extraction zone centroid: [(cx - ax) / map_size, (cy - ay) / map_size].
+		Returns [0, 0] when no zone is active or the agent has no position."""
 		if self.active_zone_index is None or not self.extraction_zones:
 			return np.zeros(2, dtype=np.float32)
 
+		a_pos = self._get_agent_position(agent_id)
+		if a_pos is None:
+			return np.zeros(2, dtype=np.float32)
+
 		zone = self.extraction_zones[self.active_zone_index]
-		cx = float(np.mean([pos[0] for pos in zone]))  # x / col centroid
-		cy = float(np.mean([pos[1] for pos in zone]))  # y / row centroid
-		return np.array([cx / self.map_size, cy / self.map_size], dtype=np.float32)
+		cx = float(np.mean([pos[0] for pos in zone]))
+		cy = float(np.mean([pos[1] for pos in zone]))
+		dx = np.clip((cx - a_pos[0]) / self.map_size, -1.0, 1.0)
+		dy = np.clip((cy - a_pos[1]) / self.map_size, -1.0, 1.0)
+		return np.array([dx, dy], dtype=np.float32)
 
 	def _build_prey_target(self, agent_id: str) -> np.ndarray:
 		"""Normalised relative direction from this yautja to the nearest (live,

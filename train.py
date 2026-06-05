@@ -82,12 +82,18 @@ def _flat_obs_space(obs_space):
 
 
 def _obs_to_tensor(value) -> torch.Tensor:
-	"""Convert a (possibly dict) observation to a (1, flat_dim) float32 tensor."""
+	"""Convert a (possibly dict) observation to a (1, flat_dim) float32 tensor.
+	NaN/inf are sanitized here so replay buffer never stores bad data."""
 	flat = _flatten_obs(value)
+	if not np.isfinite(flat).all():
+		flat = np.nan_to_num(flat, nan=0.0, posinf=1.0, neginf=0.0)
 	return torch.as_tensor(flat, dtype=torch.float32).unsqueeze(0)
 
 
 def train_dqn(args):
+	import torch._dynamo
+	torch._dynamo.config.suppress_errors = True
+
 	DQN, _, ReplayBuffer, _, default_progress_bar, _ = _import_agilerl()
 
 	env = parallel_env(render_mode=None, seed=args.seed,
@@ -123,8 +129,12 @@ def train_dqn(args):
 	human_memory = ReplayBuffer(max_size=args.memory_size, device=args.device)
 	yautja_memory = ReplayBuffer(max_size=args.memory_size, device=args.device)
 
-	SHAPE_COEF = float(getattr(args, "shape_coef", 25.0))
-	move_bias  = float(getattr(args, "move_bias", 0.0))
+	SHAPE_COEF        = float(getattr(args, "shape_coef", 25.0))
+	KILL_BONUS        = float(getattr(args, "kill_bonus", 15.0))
+	WHIFF_PENALTY     = float(getattr(args, "whiff_penalty", -0.2))
+	STEP_REWARD_HUMAN  = float(getattr(args, "step_reward_human", -0.005))
+	STEP_REWARD_YAUTJA = float(getattr(args, "step_reward_yautja", -0.05))
+	move_bias         = float(getattr(args, "move_bias", 0.0))
 
 	checkpoint_steps = sorted(getattr(args, "checkpoint_steps", None) or [])
 
@@ -137,6 +147,20 @@ def train_dqn(args):
 		[a for a in range(human_action_n) if a not in inner_env.HUMAN_ATTACK_ACTION_IDS],
 		dtype=np.int64,
 	)
+	yautja_action_n    = env.action_spaces[yautja_ids[0]].n
+	yautja_melee_ids   = np.array(sorted(inner_env.YAUTJA_MELEE_ACTION_IDS), dtype=np.int64)
+	yautja_attack_range = int(inner_env.agent_cfg["yautja"]["attack_range"])
+
+	# Resume DQN weights if requested.
+	resume_dir = getattr(args, "resume", None)
+	if resume_dir:
+		h_ckpt = os.path.join(resume_dir, "human_dqn.pt")
+		y_ckpt = os.path.join(resume_dir, "yautja_dqn.pt")
+		if not (os.path.exists(h_ckpt) and os.path.exists(y_ckpt)):
+			raise SystemExit(f"--resume: expected human_dqn.pt and yautja_dqn.pt in {resume_dir}")
+		human_agent.load_checkpoint(h_ckpt)
+		yautja_agent.load_checkpoint(y_ckpt)
+		print(f"▶ resumed DQN weights from {resume_dir}")
 
 	total_steps = 0
 	pbar = tqdm(total=args.episodes, desc="DQN episodes", unit="ep")
@@ -155,12 +179,34 @@ def train_dqn(args):
 			for agent_id in prev_agents:
 				agent = human_agent if agent_id.startswith("human") else yautja_agent
 				flat_obs = _flatten_obs(prev_obs[agent_id])
+				if not np.isfinite(flat_obs).all():
+					flat_obs = np.nan_to_num(flat_obs, nan=0.0, posinf=1.0, neginf=0.0)
 				if np.random.random() < epsilon:
 					# Biased exploration for humans: move_bias fraction of random
 					# actions are drawn only from movement IDs, avoiding the
 					# attack-heavy uniform distribution that creates camp-and-fire.
 					if agent_id.startswith("human") and move_bias > 0 and np.random.random() < move_bias:
 						chosen = int(np.random.choice(human_move_ids))
+					elif (
+						agent_id.startswith("yautja")
+						and len(yautja_melee_ids) > 0
+						and np.random.random() < 0.5
+					):
+						# Bias half of yautja random steps toward melee attacks when a
+						# human is within striking range — directional attacks are hard to
+						# discover by chance, so without this the yautja idles next to a
+						# human without attacking for the entire episode.
+						y_pos = inner_env._get_agent_position(agent_id)
+						in_range = y_pos is not None and any(
+							np.linalg.norm(np.array(y_pos) - np.array(h_pos)) <= yautja_attack_range
+							for h in prev_agents if h.startswith("human")
+							for h_pos in [inner_env._get_agent_position(h)]
+							if h_pos is not None
+						)
+						if in_range:
+							chosen = int(np.random.choice(yautja_melee_ids))
+						else:
+							chosen = int(np.random.randint(yautja_action_n))
 					else:
 						chosen = int(np.random.randint(env.action_spaces[agent_id].n))
 				else:
@@ -176,6 +222,7 @@ def train_dqn(args):
 				next_obs = obs.get(agent_id, prev_obs[agent_id])
 
 				reward = float(rewards.get(agent_id, 0.0))
+				reward += STEP_REWARD_HUMAN if agent_id.startswith("human") else STEP_REWARD_YAUTJA
 				try:
 					phi = None
 					if agent_id.startswith("human"):
@@ -192,13 +239,44 @@ def train_dqn(args):
 							h_positions = [p for p in h_positions if p is not None]
 							if h_positions:
 								min_dist = min(np.linalg.norm(np.array(y_pos) - np.array(h)) for h in h_positions)
-								phi = max(0.0, (map_size - min_dist) / map_size)
+								phi = 1.0 / (1.0 + min_dist)
 					if phi is not None:
 						reward += SHAPE_COEF * (phi - prev_potential.get(agent_id, phi))
 						prev_potential[agent_id] = phi
 				except Exception:
 					pass
 
+				# Kill bonus: mirrors the IPPO training loop — humans that terminated
+				# without extracting were killed by the yautja.
+				if agent_id.startswith("yautja"):
+					killed = [
+						h for h in actions
+						if h.startswith("human")
+						and terminations.get(h, False)
+						and h not in getattr(inner_env, "last_extracted", [])
+					]
+					reward += KILL_BONUS * len(killed)
+
+				# Whiff penalty: mirrors IPPO — penalise attacking when no yautja
+				# is within range to discourage mindless shooting.
+				elif agent_id.startswith("human"):
+					try:
+						if actions[agent_id] in inner_env.HUMAN_ATTACK_ACTION_IDS:
+							h_pos = inner_env._get_agent_position(agent_id)
+							atk_r = int(inner_env.agent_cfg["humans"]["attack_range"])
+							y_near = h_pos is not None and any(
+								(h_pos[0] - yp[0]) ** 2 + (h_pos[1] - yp[1]) ** 2 <= atk_r * atk_r
+								for a in actions if a.startswith("yautja")
+								for yp in [inner_env._get_agent_position(a)]
+								if yp is not None
+							)
+							if not y_near:
+								reward += WHIFF_PENALTY
+					except Exception:
+						pass
+
+				if not np.isfinite(reward):
+					reward = 0.0
 				episode_rewards[agent_id] += reward
 
 				transition = TensorDict(
@@ -343,8 +421,10 @@ def train_ippo(args):
 
 	# Training-only behaviour shaping (never applied in eval — keeps eval scores
 	# on the clean zero-sum env rewards while still teaching these behaviours).
-	KILL_BONUS    = float(getattr(args, "kill_bonus", 15.0))     # yautja: per human killed → commit to the kill
-	WHIFF_PENALTY = float(getattr(args, "whiff_penalty", -0.2))  # human: attacking with no yautja in range
+	KILL_BONUS         = float(getattr(args, "kill_bonus", 15.0))      # yautja: per human killed → commit to the kill
+	WHIFF_PENALTY      = float(getattr(args, "whiff_penalty", -0.2))   # human: attacking with no yautja in range
+	STEP_REWARD_HUMAN  = float(getattr(args, "step_reward_human", -0.005))
+	STEP_REWARD_YAUTJA = float(getattr(args, "step_reward_yautja", -0.05))
 
 	# Sorted list of step counts at which to snapshot policies (consumed as we pass them)
 	checkpoint_steps = sorted(getattr(args, "checkpoint_steps", None) or [])
@@ -394,6 +474,7 @@ def train_ippo(args):
 			for a_id in list(actions.keys()):
 				done = bool(termination.get(a_id, False) or truncation.get(a_id, False))
 				r    = float(reward.get(a_id, 0.0))
+				r   += STEP_REWARD_HUMAN if a_id.startswith("human") else STEP_REWARD_YAUTJA
 
 				# ── Dense reward shaping (potential-based) ────────────────
 				# phi ∈ [0, 1] is a proximity potential (1 = at the goal). The
@@ -423,7 +504,7 @@ def train_ippo(args):
 									np.linalg.norm(np.array(y_pos) - np.array(h))
 									for h in h_positions
 								)
-								phi = max(0.0, (map_size - min_dist) / map_size)   # 1 = on top of nearest human
+								phi = 1.0 / (1.0 + min_dist)
 
 					if phi is not None:
 						r += SHAPE_COEF * (phi - prev_potential.get(a_id, phi))
@@ -556,6 +637,10 @@ def main():
 	                    help="Training-only yautja reward per human killed (teaches commitment; not in eval)")
 	parser.add_argument("--whiff-penalty", type=float, default=-0.2,
 	                    help="Training-only human penalty for attacking with no yautja in range (not in eval)")
+	parser.add_argument("--step-reward-human", type=float, default=-0.005,
+	                    help="Training-only per-step time pressure for humans (not in eval)")
+	parser.add_argument("--step-reward-yautja", type=float, default=-0.05,
+	                    help="Training-only per-step time pressure for yautja (not in eval)")
 	parser.add_argument("--resume", type=str, default=None,
 	                    help="Checkpoint dir (with human_ippo.pt + yautja_ippo.pt) to resume weights from; --max-steps is then ADDITIONAL steps")
 	parser.add_argument("--log-csv", type=str, default=None,

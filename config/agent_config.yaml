@@ -6,7 +6,7 @@ humans:
   attack_range: 3
   step_recover: 0.0
   # ── Process rewards (small nudges — must not swamp the mission outcome) ──
-  step_reward: -0.005         # subordinate to ±5 terminal (≈ -5 over a full 1000-step episode)
+  step_reward: 0.0             # training-only; applied in train.py as STEP_REWARD_HUMAN
   attack_penalty: 0.0         # whiffs no longer pollute eval scores; discipline taught via training-only WHIFF_PENALTY
   attack_reward: 0.2          # small per-hit nudge for damaging the predator
   # ── Terminal / mission rewards (zero-sum, ±5 symmetric) ──
@@ -22,7 +22,7 @@ yautja:
   attack_range: 1
   step_recover: 0.0
   # ── Process rewards (small nudges) ──
-  step_reward: -0.005         # subordinate to ±5 terminal
+  step_reward: 0.0             # training-only; applied in train.py as STEP_REWARD_YAUTJA
   attack_penalty: 0.0
   attack_reward: 0.2          # small per-hit nudge, pulls it into melee
   # ── Terminal / mission rewards (zero-sum, ±5 symmetric) ──
