@@ -17,7 +17,7 @@ humans:
 yautja:
   hp: 100
   speed: 2
-  damage: 80
+  damage: 60
   view_range: 7
   attack_range: 1
   step_recover: 0.0
