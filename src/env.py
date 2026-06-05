@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import copy
 import math
 from pathlib import Path
@@ -9,10 +7,8 @@ import numpy as np
 import yaml
 from gymnasium import spaces
 from gymnasium.utils import EzPickle
-from pettingzoo.utils.conversions import parallel_to_aec_wrapper
-
 import magent2
-from magent2.environments.magent_env import magent_parallel_env, make_env
+from magent2.environments.magent_env import magent_parallel_env
 
 from .rewards import apply_extraction_rewards
 
@@ -34,7 +30,7 @@ RENDER_COLORS = {
 	"plasma_center":  (255, 140,   0),
 }
 
-RENDER_CELL_SIZE = 10
+RENDER_CELL_SIZE = 8
 RENDER_FPS       = 30
 
 
@@ -42,54 +38,56 @@ DEFAULT_AGENT_CONFIG = {
 	"humans": {
 		"hp": 80,
 		"speed": 1,
-		"damage": 5,
-		"view_range": 7,
-		"attack_range": 5,
+		"damage": 20,
+		"view_range": 4,
+		"attack_range": 3,
 		"step_recover": 0.0,
-		"step_reward": -0.01,
-		"dead_penalty": -20.0,
-		"attack_penalty": -0.02,
-		"attack_reward": 3.0,
-		"extraction_reward": 50.0,
-		"kill_reward": 0.0,
+		"step_reward": 0.0,
+		"dead_penalty": -5.0,
+		"attack_penalty": 0.0,
+		"attack_reward": 0.2,
+		"extraction_reward": 5.0,
+		"kill_reward": 20.0,
 	},
 	"yautja": {
-		"hp": 500,
+		"hp": 100,
 		"speed": 2,
-		"damage": 40,
-		"view_range": 15,
+		"damage": 80,
+		"view_range": 7,
 		"attack_range": 1,
-		"step_recover": 0.1,
-		"step_reward": -0.005,
-		"dead_penalty": -1.0,
+		"step_recover": 0.0,
+		"step_reward": 0.0,
+		"dead_penalty": -20.0,
 		"attack_penalty": 0.0,
-		"attack_reward": 0.0,
-		"kill_reward": 20.0,
+		"attack_reward": 0.2,
+		"kill_reward": 5.0,
+		"tracking_range": 50,
 		"cloak": {"duration": 20, "cooldown": 40, "reveal_distance": 2},
-		"plasma": {"range": 10, "damage": 200, "cooldown": 15, "breaks_cloak": True},
+		"plasma": {"range": 4, "damage": 40, "cooldown": 100, "breaks_cloak": True},
 		"medicomp": {"stay_steps": 5, "heal_pct": 0.1},
 	},
 }
 
 DEFAULT_ENV_CONFIG = {
-	"map": {"size": 35, "max_cycles": 1000},
+	"map": {"size": 50, "max_cycles": 1000},
 	"population": {"yautja": 1, "humans": 10},
-	"obstacles": {"foliage_density": 0.15, "rock_density": 0.05},
+	"obstacles": {"foliage_density": 0.05, "rock_density": 0.025},
 	"extraction": {
 		"zone_size": 3,
-		"zone_count": 1,          # single extraction point
-		"stay_steps": 4,
+		"zone_count": 1,
+		"stay_steps": 1,
 		"inactive_steps": 0,
 		"active_steps": 250,
-		"global_reward": 10.0,
+		"global_reward": 0.0,
 		"flare_radius": 20,
 	},
-	"noise": {"radius": 20, "decay_steps": 1},
+	"noise": {"radius": 20, "decay_steps": 12},
 	"channels": {"noise_map": True, "extraction_map": True},
 }
 
 
 def _deep_update(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
+	"""Recursively merge `updates` into `base` in place, descending into nested dicts."""
 	for key, value in updates.items():
 		if isinstance(value, dict) and isinstance(base.get(key), dict):
 			base[key] = _deep_update(base[key], value)
@@ -99,6 +97,7 @@ def _deep_update(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any
 
 
 def _load_yaml(path: Path) -> Dict[str, Any]:
+	"""Load a YAML file and return its parsed contents, or {} if the file doesn't exist."""
 	if not path.exists():
 		return {}
 	with path.open("r", encoding="utf-8") as handle:
@@ -107,6 +106,7 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
 
 
 def _load_configs(config_dir: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+	"""Load agent and env configs by deep-merging YAML files onto the hardcoded defaults."""
 	if config_dir is None:
 		config_dir = Path(__file__).resolve().parents[1] / "config"
 	agent_cfg = _deep_update(copy.deepcopy(DEFAULT_AGENT_CONFIG), _load_yaml(config_dir / "agent_config.yaml"))
@@ -123,6 +123,7 @@ def parallel_env(
 	seed: Optional[int] = None,
 	config_dir: Optional[Path] = None,
 ):
+	"""Return a parallel-API (PettingZoo) instance of the environment."""
 	return _parallel_env(
 		n_yautja=n_yautja,
 		n_humans=n_humans,
@@ -133,32 +134,8 @@ def parallel_env(
 		config_dir=config_dir,
 	)
 
-
-def raw_env(
-	n_yautja: Optional[int] = None,
-	n_humans: Optional[int] = None,
-	map_size: Optional[int] = None,
-	max_cycles: Optional[int] = None,
-	seed: Optional[int] = None,
-	config_dir: Optional[Path] = None,
-):
-	return parallel_to_aec_wrapper(
-		parallel_env(
-			n_yautja=n_yautja,
-			n_humans=n_humans,
-			map_size=map_size,
-			max_cycles=max_cycles,
-			render_mode=None,
-			seed=seed,
-			config_dir=config_dir,
-		)
-	)
-
-
-env = make_env(raw_env)
-
-
 def get_config(map_size: int, seed: Optional[int], agent_cfg: Dict[str, Any]) -> magent2.gridworld.Config:
+	"""Build the MAgent2 gridworld config for both agent types and their reward rules."""
 	gw = magent2.gridworld
 	cfg = gw.Config()
 	cfg.set({"map_width": map_size, "map_height": map_size})
@@ -212,6 +189,8 @@ def get_config(map_size: int, seed: Optional[int], agent_cfg: Dict[str, Any]) ->
 
 
 class _parallel_env(magent_parallel_env, EzPickle):
+	"""PettingZoo parallel environment implementing the Yautja vs Humans scenario."""
+
 	def __init__(
 		self,
 		n_yautja: Optional[int],
@@ -239,6 +218,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		
 		self._render_surface = None
 		self._render_clock   = None
+		self._render_font    = None
 
 		EzPickle.__init__(
 			self,
@@ -253,7 +233,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 		self.rng = np.random.default_rng(seed)
 
-		# ── Guard against silent MAgent2 segfaults ──────────────────────────
+		# Some sanity check for config values that would break some assumptions and cause silent bugs/crashes in C++
 		for role, cfg in [("humans", self.agent_cfg["humans"]),
 		                  ("yautja", self.agent_cfg["yautja"])]:
 			vr = int(cfg["view_range"])
@@ -272,7 +252,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				f"in the top-left cell (map_size={self.map_size}). "
 				f"Reduce n_humans or increase map_size."
 			)
-		# ────────────────────────────────────────────────────────────────────
+		# ---------------------------------------------------------------
 
 		config = get_config(self.map_size, seed, self.agent_cfg)
 		env = magent2.GridWorld(config)
@@ -407,39 +387,22 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			self.HUMAN_BASE_ACTION_N = 0
 			self.HUMAN_ATTACK_ACTION_IDS = set()
 
-		if yautja_agent is not None and self.include_noise_map:
-			noise_space = spaces.Box(
-				low=-1.0,
-				high=1.0,
-				shape=(self.NOISE_VECTOR_SLOTS * 2,),
-				dtype=np.float32,
-			)
-			for agent in self.agents:
-				if "yautja" in agent:
-					self.observation_spaces[agent] = spaces.Dict({
-						"vision": self.observation_spaces[agent],
-						"noise": noise_space,
-					})
-
-		# ── Yautja prey-tracking observation: normalised direction to nearest human ──
-		# Mirrors the humans' extraction_target. Without a goal-pointer the yautja is
-		# effectively blind to its prey (vision range only covers a fraction of the
-		# map, and trained humans are silent), so it cannot learn to pursue.
+		# Yautja obs space: vision + optional noise vector + prey_target direction.
+		# prey_target mirrors humans' extraction_target: without a goal-pointer the
+		# yautja is blind to its prey outside vision range and cannot learn to pursue.
 		if yautja_agent is not None:
 			self.YAUTJA_TRACKING_RANGE = float(self.agent_cfg["yautja"].get("tracking_range", self.map_size))
-			prey_target_space = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
 			for agent in self.agents:
 				if "yautja" in agent:
-					current = self.observation_spaces[agent]
-					if isinstance(current, spaces.Dict):
-						spaces_d = dict(current.spaces)
-						spaces_d["prey_target"] = prey_target_space
-						self.observation_spaces[agent] = spaces.Dict(spaces_d)
-					else:
-						self.observation_spaces[agent] = spaces.Dict({
-							"vision": current,
-							"prey_target": prey_target_space,
-						})
+					obs_d: Dict[str, spaces.Space] = {"vision": self.observation_spaces[agent]}
+					if self.include_noise_map:
+						obs_d["noise"] = spaces.Box(
+							low=-1.0, high=1.0,
+							shape=(self.NOISE_VECTOR_SLOTS * 2,),
+							dtype=np.float32,
+						)
+					obs_d["prey_target"] = spaces.Box(low=-1.0, high=1.0, shape=(2,), dtype=np.float32)
+					self.observation_spaces[agent] = spaces.Dict(obs_d)
 		else:
 			self.YAUTJA_TRACKING_RANGE = 0.0
 
@@ -459,6 +422,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					})
 
 	def reset(self, seed: Optional[int] = None, options: Optional[Dict[str, Any]] = None):
+		"""Reset to a new episode, reinitialise all trackers, and return the first observations."""
 		if seed is not None:
 			self.rng = np.random.default_rng(seed)
 			self.seed_value = seed
@@ -519,6 +483,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return observations, infos
 
 	def render(self):
+		"""Draw one frame of the current state to the pygame window."""
 		if self.render_mode != "human":
 			return
 
@@ -536,16 +501,15 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		pygame.draw.rect(surface, (0, 0, 0), (0, 0, self.map_size * RENDER_CELL_SIZE, banner_height))
 		
 		if pygame.font.get_init():
-			font = pygame.font.SysFont("Arial", 18, bold=True)
-			
+			if self._render_font is None:
+				self._render_font = pygame.font.SysFont("Arial", 18, bold=True)
 			# Exclude zombies (extracted / plasma-killed agents still alive in C++).
 			# The base class re-renders mid-step while zombies are temporarily back
 			# in self.agents, so counting them would flicker the banner back to 10.
 			y_count = len([a for a in self.agents if "yautja" in a and a not in self._zombie_agents])
 			h_count = len([a for a in self.agents if "human" in a and a not in self._zombie_agents])
-			
 			status_text = f"Y: {y_count}  vs  H: {h_count} | Step: {self.elapsed_steps}"
-			text_surf = font.render(status_text, True, (255, 255, 255))
+			text_surf = self._render_font.render(status_text, True, (255, 255, 255))
 			surface.blit(text_surf, (10, 5))
 
 		offset = banner_height 
@@ -604,16 +568,20 @@ class _parallel_env(magent_parallel_env, EzPickle):
 
 
 	def close(self):
+		"""Tear down the pygame window and release all resources."""
 		if self._render_surface is not None:
 			pygame.quit()
 			self._render_surface = None
 			self._render_clock   = None
+			self._render_font    = None
 		super().close()
 
 
 	def step(self, actions: Dict[str, int]):
-		actions = actions.copy()
-		raw_actions = actions.copy()
+		"""Advance one timestep: intercept plasma/cloak actions, run the MAgent2 backend step,
+		then apply custom post-step logic (zombie management, extraction, cooldowns, reward shaping)."""
+		actions = actions.copy()           # don't mutate the caller's dict
+		raw_actions = actions.copy()       # freeze pre-action state for medicomp "stayed" check
 		self._tick_visual_effects()
 
 		self._refresh_pos_cache()   # pre-move positions
@@ -754,53 +722,37 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				self._zombie_agents.clear()
 				return {}, rewards, terminations, truncations, infos
 
-		# ── 3. Resolve Custom Plasma Damage & Elimination Post-Step ──
+		# ── 4. Resolve Custom Plasma Damage & Elimination Post-Step ──
 		for shooter_id, target_id in plasma_targets.items():
 			if target_id in self.agents:
-				# 🚀 Get the location where the main plasma bolt landed
+				splash_r = 2
 				impact_pos = self._get_agent_position(target_id)
 				if impact_pos is not None:
-					self._add_plasma_flash(impact_pos, splash_radius=2, ttl=3)
-				
-				# Define the AoE range
-				splash_r = 2
-				
-				# Gather all victims in the blast area (including the primary target)
-				aoe_victims = []
-				
+					self._add_plasma_flash(impact_pos, splash_radius=splash_r, ttl=3)
+
 				if impact_pos is not None:
+					aoe_victims = []
 					for agent_id in list(self.agents):
 						if "human" not in agent_id:
 							continue
 						t_pos = self._get_agent_position(agent_id)
-						if t_pos is None:
-							continue
-						
-						# Calculate distance from blast center (Euclidean or Manhattan)
-						dist = math.sqrt((impact_pos[0] - t_pos[0]) ** 2 + (impact_pos[1] - t_pos[1]) ** 2)
-						if dist <= splash_r:
+						if t_pos is not None and math.hypot(
+							impact_pos[0] - t_pos[0], impact_pos[1] - t_pos[1]
+						) <= splash_r:
 							aoe_victims.append(agent_id)
 				else:
-					# Fallback if position failed: just kill the main target
+					# Fallback if position failed: just kill the primary target
 					aoe_victims = [target_id]
 
-				# Process elimination for all victims in the blast radius
 				for victim_id in aoe_victims:
-					# Mark terminated in the returned dicts so callers treat it as dead
 					if victim_id in terminations:
 						terminations[victim_id] = True
-
-					# Remove from active Python state
 					if victim_id in self.agents:
 						self.agents.remove(victim_id)
 					self.extraction_counters.pop(victim_id, None)
-
-					# The MAgent2 API has no remove_agents / set_agent_hp in this build,
-					# so the victim stays alive in C++.  Track it as a zombie so the
-					# zombie-management block above handles it correctly next step.
+					# MAgent2 has no remove_agents/set_agent_hp in this build, so the victim
+					# stays alive in C++. Track as zombie so the block above handles it next step.
 					self._zombie_agents.add(victim_id)
-
-					# Award kill reward to the shooter for each victim
 					kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
 					rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
 
@@ -815,7 +767,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				if last_pos is not None:
 					self._add_cell_flash(last_pos, RENDER_COLORS["flash_hit"], ttl=2)
 
-		# ── 4. Apply Cooldowns, Medicomp, & Extraction Updates ──
+		# ── 5. Apply Cooldowns, Medicomp, & Extraction Updates ──
 		for agent_id in self.agents:
 			if "yautja" in agent_id:
 				if agent_id in self.cloaked_agents:
@@ -878,6 +830,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return observations, rewards, terminations, truncations, infos
 
 	def generate_map(self):
+		"""Spawn agents, place extraction zones, and scatter foliage/rock obstacles for a new episode."""
 		env, map_size, handles = self.env, self.map_size, self.handles
 		self.foliage_pos = set()
 		self.rock_pos = set()
@@ -972,6 +925,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self.extraction_zones = zones
 
 	def _update_extraction_activation(self):
+		"""Activate or deactivate the extraction zone according to the active/inactive step cycle."""
 		total_cycle = self.extraction_inactive_steps + self.extraction_active_steps
 		if total_cycle <= 0 or not self.extraction_zones:
 			self.active_zone_index = None
@@ -985,6 +939,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 				self.active_zone_index = int(self.rng.integers(len(self.extraction_zones)))
 
 	def _apply_extraction(self, rewards: Dict[str, float]) -> List[str]:
+		"""Increment dwell counters for humans inside the active zone; return IDs of those that have stayed long enough to extract."""
 		extracted = []
 		if self.active_zone_index is None:
 			for agent_id in self.extraction_counters:
@@ -992,6 +947,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			return extracted
 
 		active_zone = set(self.extraction_zones[self.active_zone_index])
+		# list() snapshot needed: the loop pops from extraction_counters on extraction
 		for agent_id in list(self.extraction_counters.keys()):
 			pos = self._get_agent_position(agent_id)
 			if pos is None:
@@ -1010,6 +966,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return extracted
 
 	def _apply_vision_rules(self, observations: Dict[str, np.ndarray]):
+		"""Zero out observation cells hidden behind obstacles (Bresenham LOS trace; thermal vision ignores foliage)."""
 		# No obstacles → line of sight can never be blocked; skip entirely.
 		if not self.rock_pos and not self.foliage_pos:
 			return observations
@@ -1033,6 +990,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return observations
 
 	def _apply_cloak_mask(self, observations: Dict[str, np.ndarray]):
+		"""Erase cloaked yautja from each human's observation unless the yautja is within reveal distance."""
 		if not self.cloaked_agents:
 			return observations
 
@@ -1060,6 +1018,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return observations
 
 	def _augment_observations(self, observations: Dict[str, np.ndarray]):
+		"""Wrap raw vision arrays into dicts and attach the auxiliary noise/extraction-target/prey-target channels."""
 		updated: Dict[str, Any] = {}
 
 		for agent_id, obs in observations.items():
@@ -1157,6 +1116,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return np.array([np.clip(dx, -1.0, 1.0), np.clip(dy, -1.0, 1.0)], dtype=np.float32)
 
 	def _add_noise_event(self, pos: Tuple[int, int], radius_override: Optional[int] = None):
+		"""Append a gunshot noise event at `pos` with an optional radius override."""
 		self.noise_events.append({
 			"pos": pos,
 			"ttl": self.NOISE_DECAY,
@@ -1164,16 +1124,13 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		})
 
 	def _tick_noise_events(self):
-		if not self.noise_events:
-			return
-		kept = []
+		"""Decrement TTLs on all active noise events and discard any that have expired."""
 		for event in self.noise_events:
 			event["ttl"] -= 1
-			if event["ttl"] > 0:
-				kept.append(event)
-		self.noise_events = kept
+		self.noise_events = [e for e in self.noise_events if e["ttl"] > 0]
 
 	def _is_vision_blocked(self, start: Tuple[int, int], end: Tuple[int, int], is_thermal: bool) -> bool:
+		"""Return True if any cell on the line from `start` to `end` is an opaque obstacle (rocks block all; foliage blocks non-thermal)."""
 		x1, y1 = start  # (x, y) = (col, row)
 		x2, y2 = end
 		steps = max(abs(x2 - x1), abs(y2 - y1))
@@ -1192,6 +1149,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return False
 
 	def _apply_medicomp_heal(self, agent_id: str):
+		"""Heal the yautja by MEDICOMP_HEAL_PCT of max HP via the MAgent2 set_agent_hp API."""
 		handle, local_idx = self._get_agent_handle_and_local_index(agent_id)
 		if handle is None:
 			return
@@ -1202,12 +1160,15 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			new_hp = min(max_hp, int(hp[local_idx]) + heal)
 			self.env.set_agent_hp(handle, np.array([local_idx], dtype=np.int32), np.array([new_hp], dtype=np.int32))
 		except Exception:
+			# set_agent_hp is a C extension that raises unpredictably on some MAgent2 builds
 			return
 
 	def _agent_global_id(self, agent_id: str) -> int:
+		"""Return the global integer index of `agent_id` within possible_agents."""
 		return self.possible_agents.index(agent_id)
 
 	def _get_agent_handle_and_local_index(self, agent_id: str):
+		"""Return the MAgent2 handle and within-group index for `agent_id`, or (None, None) if not found."""
 		global_id = self._agent_global_id(agent_id)
 		for handle in self.handles:
 			ids = self.env.get_agent_id(handle)
@@ -1230,6 +1191,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		self._pos_cache = cache
 
 	def _get_agent_position(self, agent_id: str) -> Optional[Tuple[int, int]]:
+		"""Return the (x, y) grid position of `agent_id` from the position cache, or None if not found."""
 		cache = self._pos_cache
 		if cache is not None:
 			return cache.get(agent_id)
@@ -1248,6 +1210,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		return None
 
 	def _remove_agent(self, agent_id: str):
+		"""Ask MAgent2 to remove `agent_id` from the C++ simulation; silently no-ops on failure."""
 		handle, _ = self._get_agent_handle_and_local_index(agent_id)
 		if handle is None:
 			return
@@ -1255,37 +1218,33 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			global_id = self._agent_global_id(agent_id)
 			self.env.remove_agents(handle, np.array([global_id], dtype=np.int32))
 		except Exception:
+			# remove_agents is absent or broken on some MAgent2 builds; zombie tracking handles it
 			return
 
 	def _tick_visual_effects(self):
-		if self._agent_flash_effects:
-			to_remove = []
-			for agent_id, effect in self._agent_flash_effects.items():
-				effect["ttl"] -= 1
-				if effect["ttl"] <= 0:
-					to_remove.append(agent_id)
-			for agent_id in to_remove:
-				self._agent_flash_effects.pop(agent_id, None)
+		"""Decrement TTLs on all active flash effects and discard any that have expired."""
+		for effect in self._agent_flash_effects.values():
+			effect["ttl"] -= 1
+		self._agent_flash_effects = {k: v for k, v in self._agent_flash_effects.items() if v["ttl"] > 0}
 
-		if self._cell_flash_effects:
-			kept = []
-			for effect in self._cell_flash_effects:
-				effect["ttl"] -= 1
-				if effect["ttl"] > 0:
-					kept.append(effect)
-			self._cell_flash_effects = kept
+		for effect in self._cell_flash_effects:
+			effect["ttl"] -= 1
+		self._cell_flash_effects = [e for e in self._cell_flash_effects if e["ttl"] > 0]
 
 	def _add_agent_flash(self, agent_id: str, color: Tuple[int, int, int], ttl: int = 2):
+		"""Assign a flash color to `agent_id`, replacing an existing flash only if the new TTL is longer."""
 		existing = self._agent_flash_effects.get(agent_id)
 		if existing is None or ttl >= int(existing.get("ttl", 0)):
 			self._agent_flash_effects[agent_id] = {"color": color, "ttl": int(ttl)}
 
 	def _add_cell_flash(self, pos: Tuple[int, int], color: Tuple[int, int, int], ttl: int = 2):
+		"""Append a cell-level flash effect at `pos`, skipping positions outside map bounds."""
 		x, y = pos
 		if 0 <= x < self.map_size and 0 <= y < self.map_size:
 			self._cell_flash_effects.append({"pos": (x, y), "color": color, "ttl": int(ttl)})
 
 	def _add_plasma_flash(self, center: Tuple[int, int], splash_radius: int = 2, ttl: int = 3):
+		"""Stamp a circular plasma-blast flash (bright center + AoE ring) onto the cell-flash buffer."""
 		cx, cy = center
 		r2 = splash_radius * splash_radius
 		for dx in range(-splash_radius, splash_radius + 1):
@@ -1299,6 +1258,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					self._add_cell_flash(cell, RENDER_COLORS["plasma_aoe"], ttl=ttl)
 
 	def _get_agent_hp(self, agent_id: str) -> Optional[int]:
+		"""Return the current HP of `agent_id` as an int, or None if the agent cannot be found."""
 		handle, local_idx = self._get_agent_handle_and_local_index(agent_id)
 		if handle is None or local_idx is None:
 			return None
@@ -1306,6 +1266,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			hp = self.env.get_agent_hp(handle)
 			return int(hp[local_idx])
 		except Exception:
+			# get_agent_hp is a C extension that raises on some MAgent2 builds
 			return None
 
 	def print_action_mappings(self):
@@ -1314,21 +1275,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		print("       MAGENT2 TRUE ACTION SPACE MAPPINGS")
 		print("="*50)
 		
-		# self.handles contains the internal group handles
-		# self.names maps to ['yautja', 'human']
 		for handle, name in zip(self.handles, self.names):
-			print(f"\n👉 Agent Type: {name.upper()}")
+			print(f"\n  Agent Type: {name.upper()}")
 			print("-" * 30)
-			
-			# Get the total number of actions the backend expects for this group
 			base_action_num = self.env.get_action_space(handle)[0]
-			
-			# Query MAgent2's backend description for each action ID
 			for action_id in range(base_action_num):
 				desc = self.env.get_action_desc(handle, action_id)
 				print(f"  ID {action_id:2d} : {desc}")
-				
-			# Hand-rolled custom actions added in your env.py
+			# Custom actions appended beyond the base MAgent2 space
 			if name == "yautja":
 				print(f"  ID {self.PLASMA_ACTION_ID:2d} : [CUSTOM] Plasma Caster (Fire specialized range attack)")
 				print(f"  ID {self.CLOAK_ACTION_ID:2d} : [CUSTOM] Cloak Device (Toggle invisibility)")

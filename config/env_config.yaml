@@ -16,12 +16,12 @@ extraction:
   stay_steps: 1
   inactive_steps: 0
   active_steps: 250
-  global_reward: 0.0          # team bonus off → keeps human↔yautja scores zero-sum & comparable
+  global_reward: 0.0          # team bonus off to keep human-yautja scores zero-sum and comparable
   flare_radius: 20
 
 noise:
   radius: 20
-  decay_steps: 12          # noise lingers ~12 steps as a fading trail (was 1 = single-frame blip)
+  decay_steps: 12             # noise lingers 12 steps as a fading trail (previously 1 single-frame blip)
 
 channels:
   noise_map: true

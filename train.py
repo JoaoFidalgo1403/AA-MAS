@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import faulthandler
 import os
-import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -22,13 +21,13 @@ from src.env import parallel_env
 def _import_agilerl():
 	try:
 		from agilerl.algorithms.dqn import DQN
-		from agilerl.algorithms.ppo import PPO  # Imported PPO instead of MADDPG
+		from agilerl.algorithms.ppo import PPO
 		from agilerl.components.replay_buffer import ReplayBuffer
-		from agilerl.utils.utils import create_population, default_progress_bar, make_multi_agent_vect_envs
+		from agilerl.utils.utils import create_population, default_progress_bar
 	except Exception as exc:
 		raise SystemExit(f"AgileRL import failed: {exc}") from exc
 
-	return DQN, PPO, ReplayBuffer, create_population, default_progress_bar, make_multi_agent_vect_envs
+	return DQN, PPO, ReplayBuffer, create_population, default_progress_bar
 
 
 def _build_net_config() -> Dict:
@@ -46,18 +45,11 @@ def _group_agent_ids(agent_ids: List[str]) -> Tuple[List[str], List[str]]:
 	return humans, yautja
 
 
-def _save_ippo(human_agent, yautja_agent, out_dir: str):
-	"""Save both IPPO policies into out_dir (created if needed)."""
+def _save_checkpoint(human_agent, yautja_agent, out_dir: str, algo: str):
+	"""Save both policies into out_dir (created if needed)."""
 	os.makedirs(out_dir, exist_ok=True)
-	human_agent.save_checkpoint(os.path.join(out_dir, "human_ippo.pt"))
-	yautja_agent.save_checkpoint(os.path.join(out_dir, "yautja_ippo.pt"))
-
-
-def _save_dqn(human_agent, yautja_agent, out_dir: str):
-	"""Save both DQN policies into out_dir (created if needed)."""
-	os.makedirs(out_dir, exist_ok=True)
-	human_agent.save_checkpoint(os.path.join(out_dir, "human_dqn.pt"))
-	yautja_agent.save_checkpoint(os.path.join(out_dir, "yautja_dqn.pt"))
+	human_agent.save_checkpoint(os.path.join(out_dir, f"human_{algo}.pt"))
+	yautja_agent.save_checkpoint(os.path.join(out_dir, f"yautja_{algo}.pt"))
 
 
 def _epsilon_by_step(step: int, eps_start: float, eps_end: float, eps_decay: float) -> float:
@@ -94,7 +86,7 @@ def train_dqn(args):
 	import torch._dynamo
 	torch._dynamo.config.suppress_errors = True
 
-	DQN, _, ReplayBuffer, _, default_progress_bar, _ = _import_agilerl()
+	DQN, _, ReplayBuffer, _, default_progress_bar = _import_agilerl()
 
 	env = parallel_env(render_mode=None, seed=args.seed,
 	                   map_size=getattr(args, "map_size", None),
@@ -300,8 +292,8 @@ def train_dqn(args):
 			while checkpoint_steps and total_steps >= checkpoint_steps[0]:
 				milestone = checkpoint_steps.pop(0)
 				if args.save_dir:
-					_save_dqn(human_agent, yautja_agent,
-					          os.path.join(args.save_dir, f"step_{milestone}"))
+					_save_checkpoint(human_agent, yautja_agent,
+					                 os.path.join(args.save_dir, f"step_{milestone}"), "dqn")
 					pbar.write(f"✓ checkpoint saved at {milestone} steps")
 
 			if len(human_memory) >= human_agent.batch_size and total_steps % human_agent.learn_step == 0:
@@ -325,7 +317,7 @@ def train_dqn(args):
 	env.close()
 
 	if args.save_dir:
-		_save_dqn(human_agent, yautja_agent, args.save_dir)
+		_save_checkpoint(human_agent, yautja_agent, args.save_dir, "dqn")
 
 
 def train_ippo(args):
@@ -573,8 +565,8 @@ def train_ippo(args):
 			while checkpoint_steps and total_steps >= checkpoint_steps[0]:
 				milestone = checkpoint_steps.pop(0)
 				if args.save_dir:
-					_save_ippo(human_agent, yautja_agent,
-					           os.path.join(args.save_dir, f"step_{milestone}"))
+					_save_checkpoint(human_agent, yautja_agent,
+					                 os.path.join(args.save_dir, f"step_{milestone}"), "ippo")
 					pbar.write(f"✓ checkpoint saved at {milestone} steps")
 
 			# Learn when any agent has accumulated enough steps — pass full batch at once
@@ -609,7 +601,7 @@ def train_ippo(args):
 				break
 
 	if args.save_dir:
-		_save_ippo(human_agent, yautja_agent, args.save_dir)
+		_save_checkpoint(human_agent, yautja_agent, args.save_dir, "ippo")
 
 	pbar.close()
 	env.close()
@@ -671,6 +663,8 @@ def main():
 		if args.save_dir is None:
 			args.save_dir = os.path.join(os.path.dirname(__file__), "models", "ippo")
 		train_ippo(args)
+	else:
+		raise SystemExit(f"Mixed-algo training (human={human_algo}, yautja={yautja_algo}) is not supported.")
 
 
 if __name__ == "__main__":

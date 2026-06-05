@@ -3,8 +3,6 @@ Evaluation tool for DQN / IPPO agents trained with train.py.
 Mirrors train.py exactly: same obs flattening, same net config, same spaces.
 """
 
-from __future__ import annotations
-
 import argparse
 import time
 import os
