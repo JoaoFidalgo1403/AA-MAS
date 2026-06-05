@@ -47,10 +47,11 @@ python train.py --algo dqn \
     --episodes 10000 \
     --seed 1 \
     --save-dir models/dqn/seed_1 \
-    --checkpoint-steps 250000,500000 \
-    --move-bias 0.7
+    --checkpoint-steps 250000,500000,1000000 \
+    --move-bias 0.7 \
+    --memory-size 100000
+    --eps-decay 200000
 ```
-`--move-bias` increases the probability of selecting a move action during epsilon-greedy exploration. Useful for DQN because humans have many more attack actions than move actions, so uniform random exploration is heavily biased toward attacking.
 
 ### Key training flags
 
@@ -58,8 +59,9 @@ python train.py --algo dqn \
 |------|---------|-------------|
 | `--algo` | `ippo` | Algorithm: `dqn` or `ippo` |
 | `--max-steps` | 500000 | Total environment steps (IPPO) |
-| `--episodes` | 75 | Training episodes (DQN) |
-| `--memory-size` | 20000 | Replay buffer capacity (DQN) |
+| `--episodes` | 1000 | Training episodes (DQN) |
+| `--memory-size` | 50000 | Replay buffer capacity (DQN) |
+| `--eps-decay` | 20000 | epsilon Decay (DQN) |
 | `--shape-coef` | 12.0 | Potential-based shaping strength |
 | `--kill-bonus` | 5.0 | Training-only yautja bonus per kill |
 | `--whiff-penalty` | −0.2 | Training-only human penalty for out-of-range attacks |
@@ -69,6 +71,7 @@ python train.py --algo dqn \
 | `--resume` | — | Checkpoint dir to load weights from |
 | `--save-dir` | — | Where to write checkpoints |
 | `--checkpoint-steps` | — | Comma-separated step milestones to snapshot |
+|`--move-bias` | 0.7 | increases the probability of selecting a move action during epsilon-greedy exploration. Useful for DQN because humans have many more attack actions than move actions, so uniform random exploration is heavily biased toward attacking |
 
 ---
 
@@ -117,6 +120,7 @@ Changes to these files take effect immediately without modifying any Python code
 ```
 train.py              — DQN / IPPO training loop
 eval.py               — evaluation and rendering
+plot_eval.py          — evaluation and plotting
 src/
   env.py              — PettingZoo parallel environment (MAgent2 backend)
   rewards.py          — reward helpers
