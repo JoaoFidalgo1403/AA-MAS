@@ -1,7 +1,6 @@
 """Train Yautja vs Human agents with AgileRL (DQN or Independent PPO)."""
 
 from __future__ import annotations
-
 import argparse
 import os
 from pathlib import Path
@@ -605,14 +604,14 @@ def main():
 	parser.add_argument("--algo", choices=["dqn", "ippo"], default="ippo")
 	parser.add_argument("--human-algo", choices=["dqn", "ippo"], default=None)
 	parser.add_argument("--yautja-algo", choices=["dqn", "ippo"], default=None)
-	parser.add_argument("--episodes", type=int, default=75)
-	parser.add_argument("--max-steps", type=int, default=500_000)  # minimum for meaningful convergence
+	parser.add_argument("--episodes", type=int, default=10000)
+	parser.add_argument("--max-steps", type=int, default=500_000)
 	parser.add_argument("--seed", type=int, default=None)
 	parser.add_argument("--device", type=str, default="cpu")
 	parser.add_argument("--num-envs", type=int, default=1)
 	parser.add_argument("--batch-size", type=int, default=128)
-	parser.add_argument("--memory-size", type=int, default=20_000)
-	parser.add_argument("--log-interval", type=int, default=10)
+	parser.add_argument("--memory-size", type=int, default=100000)
+	parser.add_argument("--log-interval", type=int, default=100)
 	parser.add_argument("--save-dir", type=str, default=None)
 	parser.add_argument("--checkpoint-steps", type=lambda s: [int(x) for x in s.split(",") if x.strip()],
 	                    default=[], help="Comma-separated step counts to snapshot policies, e.g. 500000,700000,850000,1000000")
@@ -636,8 +635,8 @@ def main():
 	
 	parser.add_argument("--eps-start", type=float, default=1.0)
 	parser.add_argument("--eps-end", type=float, default=0.05)
-	parser.add_argument("--eps-decay", type=float, default=25_000)
-	parser.add_argument("--move-bias", type=float, default=0.0,
+	parser.add_argument("--eps-decay", type=float, default=200000)
+	parser.add_argument("--move-bias", type=float, default=0.7,
 	                    help="DQN only: fraction of random-exploration steps that sample "
 	                         "exclusively from movement actions (0=uniform, 1=always move "
 	                         "when exploring). Reduces attack-heavy bias without altering "

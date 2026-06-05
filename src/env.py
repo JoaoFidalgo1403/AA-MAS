@@ -123,6 +123,7 @@ def parallel_env(
 	render_mode: Optional[str] = None,
 	seed: Optional[int] = None,
 	config_dir: Optional[Path] = None,
+	clean_rewards: bool = False,
 ):
 	"""Return a parallel-API (PettingZoo) instance of the environment."""
 	return _parallel_env(
@@ -133,6 +134,7 @@ def parallel_env(
 		render_mode=render_mode,
 		seed=seed,
 		config_dir=config_dir,
+		clean_rewards=clean_rewards,
 	)
 
 def get_config(map_size: int, seed: Optional[int], agent_cfg: Dict[str, Any]) -> magent2.gridworld.Config:
@@ -201,8 +203,15 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		render_mode: Optional[str],
 		seed: Optional[int],
 		config_dir: Optional[Path],
+		clean_rewards: bool = False,
 	):
 		self.agent_cfg, self.env_cfg = _load_configs(config_dir)
+		
+		self.clean_rewards = bool(clean_rewards)
+		if self.clean_rewards:
+			for role in ("humans", "yautja"):
+				self.agent_cfg[role]["attack_reward"] = 0.0
+				self.agent_cfg[role]["step_reward"] = 0.0
 
 		# Provide Gymnasium-style metadata for wrappers expecting it
 		# AsyncPettingZooVecEnv looks for `env.metadata` or `env.unwrapped.metadata`.
@@ -230,6 +239,7 @@ class _parallel_env(magent_parallel_env, EzPickle):
 			render_mode,
 			seed,
 			config_dir,
+			clean_rewards,
 		)
 
 		self.rng = np.random.default_rng(seed)
@@ -691,8 +701,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		if active_zombies:
 			for z in active_zombies:
 				observations.pop(z, None)
-				rewards.pop(z, None)
+				z_reward = rewards.pop(z, 0.0)
 				truncations.pop(z, None)
+				if self.clean_rewards and z_reward:
+					for a in self.agents:
+						if "yautja" in a:
+							rewards[a] = rewards.get(a, 0.0) + z_reward
+							break
+
 				if terminations.get(z, False):
 					# Died naturally this step; base class removed it from self.agents
 					self._zombie_agents.discard(z)
@@ -712,12 +728,14 @@ class _parallel_env(magent_parallel_env, EzPickle):
 		if self.n_yautja > 0 and not any("yautja" in n for n in self._pos_cache):
 			survivors = [h for h in pre_human_pos if h in self._pos_cache]
 			if survivors:
-				escape_reward = float(self.agent_cfg["humans"]["extraction_reward"])
+				escape_reward = 0.0 if self.clean_rewards else float(self.agent_cfg["humans"]["extraction_reward"])
 				for h in survivors:
-					rewards[h] = rewards.get(h, 0.0) + escape_reward
+					if escape_reward:
+						rewards[h] = rewards.get(h, 0.0) + escape_reward
 					terminations[h] = True
 				self.agents.clear()
 				self._zombie_agents.clear()
+				self.team_sizes = [0] * len(self.handles)
 				return {}, rewards, terminations, truncations, infos
 
 		# 4. Resolve custom plasma damage and elimination post-step
@@ -754,6 +772,8 @@ class _parallel_env(magent_parallel_env, EzPickle):
 					self._zombie_agents.add(victim_id)
 					kill_reward = self.agent_cfg["yautja"].get("kill_reward", 20.0)
 					rewards[shooter_id] = rewards.get(shooter_id, 0.0) + kill_reward
+					if self.clean_rewards:
+						rewards[victim_id] = rewards.get(victim_id, 0.0) + float(self.agent_cfg["humans"]["dead_penalty"])
 
 		for human_id, prev_hp in pre_human_hp.items():
 			if prev_hp is None:

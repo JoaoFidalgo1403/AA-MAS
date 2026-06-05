@@ -1,6 +1,6 @@
 map:
   size: 50
-  max_cycles: 1000
+  max_cycles: 500
 
 population:
   yautja: 1
