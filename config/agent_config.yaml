@@ -1,7 +1,7 @@
 humans:
   hp: 80
   speed: 1
-  damage: 20
+  damage: 15
   view_range: 4
   attack_range: 3
   step_recover: 0.0
@@ -15,7 +15,7 @@ humans:
   kill_reward: 20.0           # killing the predator (bigger than one extraction, to drive the co-op stretch goal)
 
 yautja:
-  hp: 100
+  hp: 130
   speed: 2
   damage: 60
   view_range: 7
