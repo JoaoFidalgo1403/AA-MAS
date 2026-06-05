@@ -604,13 +604,13 @@ def main():
 	parser.add_argument("--algo", choices=["dqn", "ippo"], default="ippo")
 	parser.add_argument("--human-algo", choices=["dqn", "ippo"], default=None)
 	parser.add_argument("--yautja-algo", choices=["dqn", "ippo"], default=None)
-	parser.add_argument("--episodes", type=int, default=10000)
-	parser.add_argument("--max-steps", type=int, default=500_000)
+	parser.add_argument("--episodes", type=int, default=1000)
+	parser.add_argument("--max-steps", type=int, default=500000)
 	parser.add_argument("--seed", type=int, default=None)
 	parser.add_argument("--device", type=str, default="cpu")
 	parser.add_argument("--num-envs", type=int, default=1)
-	parser.add_argument("--batch-size", type=int, default=128)
-	parser.add_argument("--memory-size", type=int, default=100000)
+	parser.add_argument("--batch-size", type=int, default=64)
+	parser.add_argument("--memory-size", type=int, default=50000)
 	parser.add_argument("--log-interval", type=int, default=100)
 	parser.add_argument("--save-dir", type=str, default=None)
 	parser.add_argument("--checkpoint-steps", type=lambda s: [int(x) for x in s.split(",") if x.strip()],
@@ -635,7 +635,7 @@ def main():
 	
 	parser.add_argument("--eps-start", type=float, default=1.0)
 	parser.add_argument("--eps-end", type=float, default=0.05)
-	parser.add_argument("--eps-decay", type=float, default=200000)
+	parser.add_argument("--eps-decay", type=float, default=20000)
 	parser.add_argument("--move-bias", type=float, default=0.7,
 	                    help="DQN only: fraction of random-exploration steps that sample "
 	                         "exclusively from movement actions (0=uniform, 1=always move "
