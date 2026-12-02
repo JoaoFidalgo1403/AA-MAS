@@ -1,0 +1,10 @@
+# Python 3.11
+numpy
+magent2
+agilerl==2.4.3   # the RL framework (AgileRL 3 is a different product)
+pyyaml
+pettingzoo
+pygame
+torch
+tensordict
+tqdm
